@@ -6,17 +6,23 @@ Agent Lite es una ventana de escritorio ligera para [Claude Code](https://claude
 escrita en Rust con [GPUI](https://www.gpui.rs). Usa el comando `claude` que ya tienes instalado y su
 inicio de sesión: no pide ni guarda claves.
 
-![Un chat con una petición de permiso, la lista de chats y el uso del plan](assets/screenshot.png)
+![Un chat con la actividad desplegada, los cambios de Git al lado y el uso del plan](assets/screenshot.png)
 
 > Estado: prototipo, probado solo en Windows 11. La interfaz está en español.
 >
 > Proyecto independiente, sin relación con Anthropic. «Claude» es una marca de Anthropic.
 
 - **Chat en directo**: la respuesta aparece según llega, con Markdown.
-- **Chats anteriores**: la barra lateral los agrupa por carpeta, también los de la app de Claude y la
-  terminal, y se pueden continuar.
-- **Buscador**: encuentra chats por título o carpeta, sin importar tildes ni mayúsculas.
-- **Uso del plan**: lo gastado del límite de 5 horas y del semanal, y cuándo se restablece cada uno.
+- **Actividad resumida**: «Leyó a.rs, ejecutó 2 comandos +14 −2». Se despliega para ver cada comando, su
+  resultado y las líneas cambiadas.
+- **Cambios y archivos al lado**: los cambios de Git sin confirmar, el árbol de la carpeta y los archivos que
+  menciona Claude, con resaltado.
+- **Imágenes y PDF**: se pegan, se arrastran o se eligen con «+».
+- **Modelo, esfuerzo y permisos**: se cambian sin salir del chat, igual que se ve el contexto ocupado.
+- **Chats anteriores**: la barra lateral muestra también los de la app de Claude y la terminal, y se pueden
+  continuar. Se buscan por título o carpeta, se agrupan, se filtran y se fijan.
+- **Uso del plan y contexto**: un anillo con lo gastado de los límites de 5 horas y semanal, y una barra con lo
+  que ocupa cada chat. Al pulsarlos se ve el detalle.
 - **Permisos a la vista**: muestra completo lo que Claude quiere ejecutar o escribir, y no sigue hasta
   que se pulsa «Permitir una vez» o «Rechazar». Los botones ignoran los clics durante 0,7 s para que
   un doble clic no apruebe la petición siguiente.
@@ -43,18 +49,25 @@ tienes de sobra, puedes subir ese número.
 ## Uso
 
 ```powershell
-.\target\release\agent-lite.exe                              # la carpeta se elige en la ventana
+.\target\release\agent-lite.exe                              # sin carpeta; se puede elegir en la ventana
 .\target\release\agent-lite.exe <carpeta>                    # abre una carpeta concreta
 .\target\release\agent-lite.exe <carpeta> --model sonnet     # con otro modelo
 ```
 
 - «Intro» envía y «Mayús+Intro» salta de línea.
-- «Nuevo» empieza un chat en la carpeta actual; el «+» de una carpeta, en esa carpeta.
+- No hace falta elegir carpeta: con «Empezar desde cero», el chat recibe una vacía en
+  `%LOCALAPPDATA%\agent-lite\scratch-workspaces`.
+- «Nuevo» o «Ctrl+N» empieza un chat en la carpeta actual; el «+» de una carpeta, en esa carpeta.
+- «/» muestra los comandos y las skills de Claude Code: «Intro» completa el elegido y otra vez «Intro» lo envía.
+- «+» añade archivos, da acceso a otra carpeta o compacta la conversación.
+- El modo de permisos empieza en manual en cada chat. «Aceptar ediciones», «Plan» y «Automático» se eligen
+  debajo del cuadro de mensaje.
+- «Ctrl+Mayús+D» abre los cambios, «Ctrl+Mayús+F» los archivos y «Ctrl+U» el selector de adjuntos.
 - «Ctrl+K» va al buscador: «Intro» abre el primer resultado y «Esc» borra la búsqueda.
 - Las flechas de la barra de título, o los botones laterales del ratón, recorren los chats vistos desde que
   se abrió la ventana.
 - El uso se consulta al abrir la ventana, después de cada respuesta y al volver a ella si han pasado
-  más de 5 minutos. Un clic en los medidores lo actualiza. Consultarlo no gasta límite.
+  más de 5 minutos. El contexto de un chat guardado se calcula al abrirlo. Ninguna de las dos cosas gasta límite.
 - Un chat abierto en otro programa se continúa en una copia, para no estropear el original.
 - Las carpetas que ya no existen salen al final: sus chats se pueden leer, pero no continuar.
 
@@ -63,6 +76,8 @@ tienes de sobra, puedes subir ese número.
 - La aplicación no envía datos por su cuenta: toda la comunicación con Anthropic la hace Claude Code.
 - Los chats se leen de la carpeta de Claude Code (`~/.claude/projects`, o la que indique
   `CLAUDE_CONFIG_DIR`) y no se copian a otro sitio.
+- Las preferencias se guardan en `%APPDATA%\agent-lite\settings.json`: modelo, esfuerzo, orden de la lista y
+  chats fijados.
 - Las imágenes remotas de las respuestas no se cargan, para que no puedan enviar datos fuera.
 
 ## Cómo funciona
@@ -87,16 +102,17 @@ cargo test -p agent-lite-core -- --ignored   # con la cuenta real, sin gastar l�
 
 ## Límites conocidos
 
-- Siempre arranca en modo manual, pero Claude Code no pregunta por lo que ya permitan las reglas de su
+- Aunque el modo sea el manual, Claude Code no pregunta por lo que ya permitan las reglas de su
   configuración ni por las acciones de solo lectura.
 - Un solo chat a la vez: para cambiar hay que esperar a que Claude termine o detenerlo.
-- De un chat largo se muestran las últimas 400 entradas. No aparecen los fijados ni se distinguen los
-  archivados de la app de Claude.
+- De un chat largo se muestran las últimas 400 entradas. No se distinguen los fijados ni los archivados de
+  la app de Claude.
 - El buscador mira el título y la carpeta, no el contenido de los chats.
 - El formato de los chats guardados es interno de Claude Code, y la consulta del uso es experimental:
   ambos pueden cambiar con una versión nueva.
-- Sin un chat en marcha, consultar el uso abre `claude` durante unos segundos.
-- Claude no puede hacer preguntas con opciones: `AskUserQuestion` está desactivada.
+- Sin un chat en marcha, consultar el uso o el contexto abre `claude` durante unos segundos.
+- No incluye terminal ni navegador: «Terminal del sistema» abre la de Windows en la carpeta del chat.
+- No funciona con sesiones en la nube, por SSH ni de Remote Control.
 
 ## Licencia
 

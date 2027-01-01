@@ -1,12 +1,21 @@
 //! Barra lateral: los chats guardados, agrupados por carpeta.
 
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
-use agent_lite_core::{history::SessionInfo, search};
+use agent_lite_core::{
+    history::SessionInfo,
+    search,
+    settings::{GroupBy, SCRATCH, Settings, SortBy},
+};
 use gpui_kit::{
     component::{
-        Icon, IconName, Sizable as _, h_flex,
+        Icon, Sizable as _, h_flex,
         input::{Input, InputState},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         tooltip::Tooltip,
         v_flex,
@@ -15,7 +24,11 @@ use gpui_kit::{
     *,
 };
 
-use crate::{chat::Chat, palette};
+use crate::{
+    chat::Chat,
+    icons::{self, IconName, icon, icon_button},
+    palette,
+};
 
 pub const WIDTH: f32 = 300.;
 /// Chats que se ven de cada carpeta antes de pulsar «Mostrar más».
@@ -26,8 +39,16 @@ const MAX_RESULTS: usize = 50;
 
 const NO_FOLDER: &str = "Sin carpeta";
 
+const PINNED: &str = "Fijados";
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Opciones de «Última actividad», en días.
+const PERIODS: [(u64, &str); 4] =
+    [(0, "Cualquier fecha"), (1, "Último día"), (7, "Últimos 7 días"), (30, "Últimos 30 días")];
+
 struct Group {
-    folder: PathBuf,
+    title: SharedString,
+    /// Solo si el grupo es una carpeta.
+    folder: Option<PathBuf>,
     /// La carpeta se movió o se borró: el chat se puede leer, pero no continuar.
     missing: bool,
     sessions: Vec<SessionInfo>,
@@ -35,15 +56,17 @@ struct Group {
 
 #[derive(Default)]
 pub struct Sidebar {
+    /// Todos los chats, del más reciente al más antiguo.
+    sessions: Vec<SessionInfo>,
     groups: Vec<Group>,
-    closed: HashSet<PathBuf>,
-    expanded: HashSet<PathBuf>,
+    closed: HashSet<SharedString>,
+    expanded: HashSet<SharedString>,
     /// Texto buscado, ya pasado por `search::fold`. Vacío si no se busca nada.
     query: String,
 }
 
 /// Windows no distingue mayúsculas en las rutas.
-fn same_folder(a: &PathBuf, b: &PathBuf) -> bool {
+pub fn same_folder(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
     } else {
@@ -51,9 +74,13 @@ fn same_folder(a: &PathBuf, b: &PathBuf) -> bool {
     }
 }
 
+/// Carpeta creada para un chat sin proyecto, por esta aplicación o por la de Claude.
+pub fn is_scratch(folder: &Path) -> bool {
+    folder.components().any(|part| part.as_os_str() == SCRATCH)
+}
+
 pub fn folder_name(folder: &std::path::Path) -> SharedString {
-    // La app de escritorio crea estas carpetas para los chats que no tienen una propia.
-    if folder.components().any(|part| part.as_os_str() == "scratch-workspaces") {
+    if is_scratch(folder) {
         return NO_FOLDER.into();
     }
     match folder.file_name() {
@@ -63,28 +90,86 @@ pub fn folder_name(folder: &std::path::Path) -> SharedString {
 }
 
 impl Sidebar {
-    /// Recibe los chats del más reciente al más antiguo; las carpetas van por orden alfabético y,
-    /// al final, las que ya no existen.
-    pub fn set_sessions(&mut self, sessions: Vec<SessionInfo>) {
-        self.groups.clear();
-        for session in sessions {
-            match self.groups.iter_mut().find(|group| same_folder(&group.folder, &session.folder)) {
-                Some(group) => group.sessions.push(session),
-                None => self.groups.push(Group {
-                    missing: !session.folder.is_dir(),
-                    folder: session.folder.clone(),
-                    sessions: vec![session],
-                }),
-            }
+    /// Recibe los chats del más reciente al más antiguo.
+    pub fn set_sessions(&mut self, sessions: Vec<SessionInfo>, settings: &Settings) {
+        self.sessions = sessions;
+        self.rebuild(settings);
+    }
+
+    /// Reparte los chats según las preferencias. Los fijados van siempre arriba y sin filtrar.
+    pub fn rebuild(&mut self, settings: &Settings) {
+        let (pinned, mut rest): (Vec<_>, Vec<_>) =
+            self.sessions.iter().cloned().partition(|session| settings.pinned.contains(&session.id));
+        let now = SystemTime::now();
+        let age = |session: &SessionInfo| now.duration_since(session.modified).unwrap_or_default();
+        if settings.recent_days > 0 {
+            rest.retain(|session| age(session) <= DAY * settings.recent_days as u32);
         }
-        self.groups.sort_by_cached_key(|group| {
-            let name = folder_name(&group.folder);
-            (group.missing, name.as_ref() == NO_FOLDER, name.to_lowercase())
-        });
+        if settings.sort_by == SortBy::Title {
+            rest.sort_by_cached_key(|session| search::fold(&session.title));
+        }
+
+        let group = |title: SharedString, sessions| Group { title, folder: None, missing: false, sessions };
+        let mut groups: Vec<Group> = Vec::new();
+        match settings.group_by {
+            GroupBy::Folder => {
+                for session in rest {
+                    let scratch = is_scratch(&session.folder);
+                    // Cada chat sin proyecto tiene su propia carpeta, pero van todos juntos.
+                    let same = |group: &&mut Group| match &group.folder {
+                        Some(folder) => same_folder(folder, &session.folder),
+                        None => scratch,
+                    };
+                    match groups.iter_mut().find(same) {
+                        Some(group) => group.sessions.push(session),
+                        None => groups.push(Group {
+                            title: folder_name(&session.folder),
+                            missing: !scratch && !session.folder.is_dir(),
+                            folder: (!scratch).then(|| session.folder.clone()),
+                            sessions: vec![session],
+                        }),
+                    }
+                }
+                // Por orden alfabético y, al final, las carpetas que ya no existen.
+                groups.sort_by_cached_key(|group| {
+                    (group.missing, group.title.as_ref() == NO_FOLDER, group.title.to_lowercase())
+                });
+            }
+            GroupBy::Date => {
+                let mut older = rest;
+                let limits = [(1, "Último día"), (7, "Últimos 7 días"), (30, "Últimos 30 días")];
+                for (days, title) in limits {
+                    let (inside, outside) = older.into_iter().partition(|session| age(session) <= DAY * days);
+                    groups.push(group(title.into(), inside));
+                    older = outside;
+                }
+                groups.push(group("Anteriores".into(), older));
+            }
+            GroupBy::Nothing => groups.push(group("Chats".into(), rest)),
+        }
+        groups.insert(0, group(PINNED.into(), pinned));
+        groups.retain(|group| !group.sessions.is_empty());
+        self.groups = groups;
     }
 
     pub fn find(&self, id: &str) -> Option<&SessionInfo> {
-        self.groups.iter().flat_map(|group| &group.sessions).find(|session| session.id == id)
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    /// Carpetas usadas hace poco que aún existen.
+    pub fn recent_folders(&self, limit: usize) -> Vec<PathBuf> {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for session in &self.sessions {
+            let folder = &session.folder;
+            if folders.len() < limit
+                && !is_scratch(folder)
+                && !folders.iter().any(|other| same_folder(other, folder))
+                && folder.is_dir()
+            {
+                folders.push(folder.clone());
+            }
+        }
+        folders
     }
 
     pub fn set_query(&mut self, text: &str) {
@@ -96,23 +181,18 @@ impl Sidebar {
         if self.query.is_empty() {
             return Vec::new();
         }
-        let mut results: Vec<_> = self
-            .groups
+        self.sessions
             .iter()
-            .flat_map(|group| {
-                let folder = folder_name(&group.folder);
-                group.sessions.iter().filter(move |session| {
-                    search::matches(&self.query, &format!("{} {folder}", session.title))
-                })
+            .filter(|session| {
+                let text = format!("{} {}", session.title, folder_name(&session.folder));
+                search::matches(&self.query, &text)
             })
-            .collect();
-        results.sort_by_key(|session| std::cmp::Reverse(session.modified));
-        results
+            .collect()
     }
 
-    fn toggle(set: &mut HashSet<PathBuf>, folder: &PathBuf) {
-        if !set.remove(folder) {
-            set.insert(folder.clone());
+    fn toggle(set: &mut HashSet<SharedString>, title: &SharedString) {
+        if !set.remove(title) {
+            set.insert(title.clone());
         }
     }
 
@@ -121,16 +201,19 @@ impl Sidebar {
         &self,
         current: Option<&str>,
         search: &Entity<InputState>,
+        settings: &Settings,
         footer: impl IntoElement,
         cx: &mut Context<Chat>,
     ) -> impl IntoElement {
         let list: Vec<AnyElement> = if self.query.is_empty() {
             let groups = self.groups.iter().enumerate();
             groups
-                .map(|(index, group)| self.render_group(index, group, current, cx).into_any_element())
+                .map(|(index, group)| {
+                    self.render_group(index, group, current, settings, cx).into_any_element()
+                })
                 .collect()
         } else {
-            self.render_results(current, cx)
+            self.render_results(current, settings, cx)
         };
         v_flex()
             .w(px(WIDTH))
@@ -143,18 +226,40 @@ impl Sidebar {
             .child(
                 v_flex()
                     .p_2()
-                    .gap_1()
+                    .gap(px(2.))
                     .child(
-                        row("new-chat", "Nuevo", false)
-                            .child(Icon::new(IconName::Plus).small())
+                        row("new-chat", "Nuevo", current.is_none())
+                            .group("new")
+                            .child(icon(IconName::Plus, icons::LARGE))
                             .child("Nuevo")
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette::MUTED))
+                                    .opacity(0.)
+                                    .group_hover("new", |style| style.opacity(1.))
+                                    .child(if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl+N" }),
+                            )
                             .on_click(cx.listener(|chat, _, window, cx| chat.new_chat(None, window, cx))),
                     )
+                    // Una fila más de la lista, aunque se escribe en ella.
                     .child(
-                        Input::new(search)
-                            .aria_label("Buscar chats")
-                            .prefix(Icon::new(IconName::Search).small().text_color(rgb(palette::MUTED)))
-                            .cleanable(true),
+                        h_flex()
+                            .h(px(32.))
+                            .pl(px(10.))
+                            .rounded_md()
+                            .hover(|style| style.bg(rgb(palette::HOVER)))
+                            .child(icon(IconName::Search, icons::MEDIUM).flex_shrink_0())
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(search)
+                                        .aria_label("Buscar chats")
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .cleanable(true),
+                                ),
+                            ),
                     ),
             )
             .child(div().flex_1().min_h_0().child(
@@ -163,7 +268,12 @@ impl Sidebar {
             .child(footer)
     }
 
-    fn render_results(&self, current: Option<&str>, cx: &mut Context<Chat>) -> Vec<AnyElement> {
+    fn render_results(
+        &self,
+        current: Option<&str>,
+        settings: &Settings,
+        cx: &mut Context<Chat>,
+    ) -> Vec<AnyElement> {
         let results = self.results();
         let note = match results.len() {
             0 => "Ningún chat coincide".to_string(),
@@ -175,20 +285,19 @@ impl Sidebar {
         let rows = results.into_iter().take(MAX_RESULTS).map(|session| {
             let target = session.clone();
             let id = SharedString::from(format!("result-{}", session.id));
-            row(id, session.title.clone(), current == Some(session.id.as_str()))
-                .h(px(48.))
+            let content = v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(SharedString::from(session.title.clone())))
                 .child(
-                    v_flex()
-                        .min_w_0()
-                        .child(div().truncate().child(SharedString::from(session.title.clone())))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(rgb(palette::MUTED))
-                                .child(folder_name(&session.folder)),
-                        ),
-                )
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette::MUTED))
+                        .child(folder_name(&session.folder)),
+                );
+            session_row(id, session, current == Some(session.id.as_str()), settings, content, cx)
+                .h(px(48.))
                 .on_click(cx.listener(move |chat, _, window, cx| chat.open(target.clone(), window, cx)))
                 .into_any_element()
         });
@@ -200,72 +309,88 @@ impl Sidebar {
         index: usize,
         group: &Group,
         current: Option<&str>,
+        settings: &Settings,
         cx: &mut Context<Chat>,
     ) -> impl IntoElement + use<> {
-        let closed = self.closed.contains(&group.folder);
-        let expanded = self.expanded.contains(&group.folder);
+        let closed = self.closed.contains(&group.title);
+        let expanded = self.expanded.contains(&group.title);
         let visible = match (closed, expanded) {
             (true, _) => 0,
             (false, true) => group.sessions.len(),
             (false, false) => group.sessions.len().min(COLLAPSED_COUNT),
         };
         let hidden = group.sessions.len() - visible;
-        let path: SharedString = group.folder.display().to_string().into();
-        let (toggle_folder, new_folder, more_folder) =
-            (group.folder.clone(), group.folder.clone(), group.folder.clone());
+        let path = group.folder.as_ref().map(|folder| SharedString::from(folder.display().to_string()));
+        let (toggle_title, more_title) = (group.title.clone(), group.title.clone());
+        let new_chat = group.folder.clone().map(|folder| {
+            div()
+                .id(("new-in", index))
+                .role(Role::Button)
+                .aria_label(format!("Chat nuevo en {}", group.title))
+                .p_1()
+                .rounded_md()
+                // Transparente y no oculto: un elemento oculto no recibe pulsaciones de accesibilidad.
+                .opacity(0.)
+                .group_hover("folder", |style| style.opacity(1.))
+                .hover(|style| style.bg(rgb(palette::SURFACE)))
+                .child(icon(IconName::Plus, icons::SMALL))
+                .on_click(cx.listener(move |chat, _, window, cx| {
+                    cx.stop_propagation();
+                    chat.new_chat(Some(folder.clone()), window, cx);
+                }))
+        });
+        let filter = div()
+            .id(("filter-in", index))
+            // El menú heredaría la letra del encabezado.
+            .font_weight(FontWeight::NORMAL)
+            .text_size(px(14.))
+            .opacity(0.)
+            .group_hover("folder", |style| style.opacity(1.))
+            // Abrir el menú no debe plegar el grupo.
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(render_filter(("filter", index), settings, cx));
 
         v_flex()
             .w_full()
-            .pt_4()
+            .pt(px(22.))
             .gap(px(2.))
             .child(
                 h_flex()
                     .id(("group", index))
                     .role(Role::Button)
-                    .aria_label(folder_name(&group.folder))
+                    .aria_label(group.title.clone())
                     .aria_expanded(!closed)
                     .group("folder")
                     .h(px(28.))
                     .px_2()
                     .gap_1()
-                    .text_size(px(13.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette::MUTED))
                     .cursor_pointer()
-                    .child(div().min_w_0().truncate().child(folder_name(&group.folder)))
+                    .child(div().min_w_0().truncate().child(group.title.clone()))
                     .when(group.missing, |header| header.child("(no existe)"))
                     .child(
                         Icon::new(if closed { IconName::ChevronRight } else { IconName::ChevronDown })
                             .xsmall(),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id(("new-in", index))
-                            .role(Role::Button)
-                            .aria_label(format!("Chat nuevo en {}", folder_name(&group.folder)))
-                            .p_1()
-                            .rounded_md()
-                            // Transparente y no oculto: un elemento oculto no recibe pulsaciones de accesibilidad.
-                            .opacity(0.)
-                            .group_hover("folder", |style| style.opacity(1.))
-                            .hover(|style| style.bg(rgb(palette::SURFACE)))
-                            .child(Icon::new(IconName::Plus).xsmall())
-                            .on_click(cx.listener(move |chat, _, window, cx| {
-                                cx.stop_propagation();
-                                chat.new_chat(Some(new_folder.clone()), window, cx);
-                            })),
-                    )
-                    .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+                    .child(filter)
+                    .children(new_chat)
+                    .when_some(path, |header, path| {
+                        header.tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+                    })
                     .on_click(cx.listener(move |chat, _, _, cx| {
-                        Self::toggle(&mut chat.sidebar.closed, &toggle_folder);
+                        Self::toggle(&mut chat.sidebar.closed, &toggle_title);
                         cx.notify();
                     })),
             )
             .children(group.sessions.iter().take(visible).map(|session| {
                 let selected = current == Some(session.id.as_str());
                 let target = session.clone();
-                row(SharedString::from(session.id.clone()), session.title.clone(), selected)
-                    .child(div().min_w_0().truncate().child(SharedString::from(session.title.clone())))
+                let content =
+                    div().flex_1().min_w_0().truncate().child(SharedString::from(session.title.clone()));
+                session_row(session.id.clone().into(), session, selected, settings, content, cx)
                     .on_click(cx.listener(move |chat, _, window, cx| chat.open(target.clone(), window, cx)))
             }))
             .when(!closed && (hidden > 0 || expanded), |list| {
@@ -279,12 +404,120 @@ impl Sidebar {
                             format!("Mostrar {hidden} más")
                         })
                         .on_click(cx.listener(move |chat, _, _, cx| {
-                            Self::toggle(&mut chat.sidebar.expanded, &more_folder);
+                            Self::toggle(&mut chat.sidebar.expanded, &more_title);
                             cx.notify();
                         })),
                 )
             })
     }
+}
+
+/// Lo que se puede hacer con un chat guardado.
+pub fn chat_menu(
+    session: &SessionInfo,
+    settings: &Settings,
+    cx: &Context<Chat>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<> {
+    let chat = cx.entity().downgrade();
+    let pinned = settings.pinned.contains(&session.id);
+    let (session_id, folder) = (session.id.clone(), session.folder.clone());
+    move |menu, _, _| {
+        let (chat, pinned_id, copied_id) = (chat.clone(), session_id.clone(), session_id.clone());
+        let (exists, folder) = (folder.is_dir(), folder.clone());
+        menu.item(PopupMenuItem::new(if pinned { "Quitar de fijados" } else { "Fijar" }).on_click(
+            move |_, _, cx| {
+                let _ = chat.update(cx, |chat, cx| chat.toggle_pinned(&pinned_id, cx));
+            },
+        ))
+        .item(
+            PopupMenuItem::new("Abrir la carpeta")
+                .disabled(!exists)
+                .on_click(move |_, _, cx| cx.reveal_path(&folder)),
+        )
+        .item(PopupMenuItem::new("Copiar el identificador").on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied_id.clone()));
+        }))
+    }
+}
+
+/// Fila de un chat con su menú, que aparece al pasar por encima.
+fn session_row(
+    id: SharedString,
+    session: &SessionInfo,
+    selected: bool,
+    settings: &Settings,
+    content: impl IntoElement,
+    cx: &mut Context<Chat>,
+) -> Stateful<Div> {
+    let menu = icon_button(SharedString::from(format!("menu-{id}")), IconName::Ellipsis, icons::SMALL)
+        .dropdown_menu(chat_menu(session, settings, cx));
+    // Encima del título y no a su lado, para no quitarle sitio cuando no se ve.
+    let background = rgb(if selected { palette::SELECTED } else { palette::HOVER });
+    row(id, session.title.clone(), selected).relative().group("session").child(content).child(
+        div()
+            .id("menu")
+            .absolute()
+            .right_1()
+            .rounded_md()
+            .bg(background)
+            .opacity(0.)
+            .group_hover("session", |style| style.opacity(1.))
+            // Abrir el menú no debe abrir también el chat.
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(menu),
+    )
+}
+
+fn render_filter(
+    id: (&'static str, usize),
+    settings: &Settings,
+    cx: &mut Context<Chat>,
+) -> impl IntoElement + use<> {
+    let chat = cx.entity().downgrade();
+    let (group_by, sort_by, recent_days) = (settings.group_by, settings.sort_by, settings.recent_days);
+    fn option(
+        menu: PopupMenu,
+        label: &'static str,
+        checked: bool,
+        chat: &WeakEntity<Chat>,
+        change: impl Fn(&mut Settings) + 'static,
+    ) -> PopupMenu {
+        let chat = chat.clone();
+        menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+            let _ = chat.update(cx, |chat, cx| chat.change_settings(&change, cx));
+        }))
+    }
+    icon_button(id, IconName::ListFilter, icons::SMALL).tooltip("Agrupar, ordenar y filtrar").dropdown_menu(
+        move |menu, window, cx| {
+            let (groups, sorts, periods) = (chat.clone(), chat.clone(), chat.clone());
+            menu.submenu("Agrupar por", window, cx, move |menu, _, _| {
+                [("Carpeta", GroupBy::Folder), ("Fecha", GroupBy::Date), ("Sin agrupar", GroupBy::Nothing)]
+                    .into_iter()
+                    .fold(menu, |menu, (label, value)| {
+                        option(menu, label, group_by == value, &groups, move |settings| {
+                            settings.group_by = value
+                        })
+                    })
+            })
+            .submenu("Ordenar por", window, cx, move |menu, _, _| {
+                [("Última actividad", SortBy::Updated), ("Nombre", SortBy::Title)].into_iter().fold(
+                    menu,
+                    |menu, (label, value)| {
+                        option(menu, label, sort_by == value, &sorts, move |settings| {
+                            settings.sort_by = value
+                        })
+                    },
+                )
+            })
+            .submenu("Última actividad", window, cx, move |menu, _, _| {
+                PERIODS.into_iter().fold(menu, |menu, (days, label)| {
+                    option(menu, label, recent_days == days, &periods, move |settings| {
+                        settings.recent_days = days;
+                    })
+                })
+            })
+        },
+    )
 }
 
 fn row(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {

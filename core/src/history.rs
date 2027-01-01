@@ -12,13 +12,20 @@ use std::{
 
 use serde_json::Value;
 
-use crate::protocol::tool_summary;
+use crate::{
+    activity::{self, Picture, ToolCall, ToolState},
+    time::Timestamp,
+};
 
 /// Algunos registros pasan de 50 MB. Los datos de la lista se repiten a lo largo del archivo, así
 /// que basta con leer el principio y el final.
 const HEAD_BYTES: u64 = 256 * 1024;
 const TAIL_BYTES: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
 const TITLE_CHARS: usize = 80;
+/// Título de un mensaje que solo trae imágenes.
+const ONLY_PICTURES: &str = "[imagen]";
+/// Imágenes que se conservan de un chat: descodificadas ocupan varios megas cada una.
+const MAX_PICTURES: usize = 24;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionInfo {
@@ -31,15 +38,25 @@ pub struct SessionInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HistoryEntry {
-    User(String),
-    Assistant(String),
-    Tool { id: String, summary: String, failed: bool },
+    User { text: String, pictures: Vec<Picture>, at: Option<Timestamp> },
+    Assistant { text: String, at: Option<Timestamp> },
+    Tool(Box<ToolCall>),
 }
 
 fn claude_dir() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
+}
+
+/// Instrucciones (`CLAUDE.md`) y memoria que Claude Code usa en una carpeta, si existen.
+pub fn instructions_and_memory(folder: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let instructions = [folder.join("CLAUDE.md"), folder.join(".claude").join("CLAUDE.md")];
+    // Claude Code nombra así la carpeta de cada proyecto.
+    let slug: String =
+        folder.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let memory = claude_dir().map(|dir| dir.join("projects").join(slug).join("memory").join("MEMORY.md"));
+    (instructions.into_iter().find(|path| path.is_file()), memory.filter(|path| path.is_file()))
 }
 
 /// Recuerda lo ya leído para no volver a abrir los registros que no han cambiado.
@@ -153,6 +170,8 @@ fn user_text(message: &Value) -> Option<String> {
         _ => return None,
     };
     remove_sections(&mut text, "<system-reminder>", "</system-reminder>");
+    // Claude Code apunta así de qué archivo salió cada imagen.
+    remove_sections(&mut text, "[Image: source:", "]");
     let has_image =
         content.as_array().is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"));
     let text = text.trim();
@@ -161,9 +180,8 @@ fn user_text(message: &Value) -> Option<String> {
         return None;
     }
     match (text.is_empty(), has_image) {
-        (false, true) => Some(format!("[imagen]\n{text}")),
-        (false, false) => Some(text.to_string()),
-        (true, true) => Some("[imagen]".to_string()),
+        (false, _) => Some(text.to_string()),
+        (true, true) => Some(ONLY_PICTURES.to_string()),
         (true, false) => None,
     }
 }
@@ -195,35 +213,38 @@ pub fn load(path: &Path, limit: usize) -> std::io::Result<(Vec<HistoryEntry>, bo
         if message["isSidechain"] == true {
             continue;
         }
-        let blocks = message["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let at = message["timestamp"].as_str().and_then(|time| time.parse().ok());
+        let content = &message["message"]["content"];
         if message["type"] == "user" {
-            for block in blocks.iter().filter(|block| block["is_error"] == true) {
-                for entry in &mut entries {
-                    if let HistoryEntry::Tool { id, failed, .. } = entry
-                        && block["tool_use_id"] == id.as_str()
-                    {
-                        *failed = true;
-                    }
+            for result in activity::results(&message) {
+                let call = entries.iter_mut().rev().find_map(|entry| match entry {
+                    HistoryEntry::Tool(call) if call.id == result.id => Some(call),
+                    _ => None,
+                });
+                if let Some(call) = call {
+                    call.finish(result);
                 }
             }
-            if !blocks.iter().any(|block| block["type"] == "tool_result")
-                && let Some(text) = user_text(&message)
-            {
-                entries.push_back(HistoryEntry::User(text));
+            let is_result = content
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"));
+            if !is_result && let Some(text) = user_text(&message) {
+                let text = if text == ONLY_PICTURES { String::new() } else { text };
+                entries.push_back(HistoryEntry::User { text, pictures: activity::pictures(content), at });
             }
         } else if message["type"] == "assistant" {
-            for block in blocks {
+            for block in content.as_array().into_iter().flatten() {
                 if block["type"] == "text" {
                     let text = block["text"].as_str().unwrap_or_default().trim();
                     if !text.is_empty() {
-                        entries.push_back(HistoryEntry::Assistant(text.to_string()));
+                        entries.push_back(HistoryEntry::Assistant { text: text.to_string(), at });
                     }
                 } else if block["type"] == "tool_use" {
-                    entries.push_back(HistoryEntry::Tool {
-                        id: block["id"].as_str().unwrap_or_default().to_string(),
-                        summary: tool_summary(block["name"].as_str().unwrap_or_default(), &block["input"]),
-                        failed: false,
-                    });
+                    entries.push_back(HistoryEntry::Tool(Box::new(ToolCall::new(
+                        block["id"].as_str().unwrap_or_default().to_string(),
+                        block["name"].as_str().unwrap_or_default().to_string(),
+                        block["input"].clone(),
+                    ))));
                 }
             }
         }
@@ -231,6 +252,22 @@ pub fn load(path: &Path, limit: usize) -> std::io::Result<(Vec<HistoryEntry>, bo
             entries.pop_front();
             truncated = true;
         }
+    }
+    let mut room = MAX_PICTURES;
+    for entry in entries.iter_mut().rev() {
+        let pictures = match entry {
+            HistoryEntry::User { pictures, .. } => pictures,
+            HistoryEntry::Tool(call) => {
+                // Lo que quedó a medias no sigue en marcha.
+                if call.state == ToolState::Running {
+                    call.state = ToolState::Done;
+                }
+                &mut call.pictures
+            }
+            HistoryEntry::Assistant { .. } => continue,
+        };
+        pictures.truncate(room);
+        room -= pictures.len();
     }
     Ok((entries.into(), truncated))
 }
@@ -382,16 +419,32 @@ mod tests {
         );
         let (entries, truncated) = load(&path, 10).unwrap();
         assert!(!truncated);
-        assert_eq!(
-            entries,
-            [
-                HistoryEntry::User("crea a.txt".into()),
-                HistoryEntry::Assistant("Voy.".into()),
-                HistoryEntry::Tool { id: "t1".into(), summary: "Write  a.txt".into(), failed: true },
-            ]
-        );
+        let [
+            HistoryEntry::User { text, .. },
+            HistoryEntry::Assistant { text: answer, .. },
+            HistoryEntry::Tool(call),
+        ] = entries.as_slice()
+        else {
+            panic!("entradas inesperadas: {entries:?}");
+        };
+        assert_eq!((text.as_str(), answer.as_str()), ("crea a.txt", "Voy."));
+        assert_eq!((call.state, call.output.as_str()), (ToolState::Failed, "no"));
         let (entries, truncated) = load(&path, 1).unwrap();
         assert!(truncated);
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn keeps_the_pictures_of_a_message() {
+        let projects = TempProjects::new("pictures");
+        let path = projects.write(
+            "s1",
+            &[r#"{"type":"user","message":{"content":[{"type":"text","text":"mira\n[Image: source: C:\\x\\1.png]"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aG9sYQ=="}}]}}"#],
+        );
+        let (entries, _) = load(&path, 10).unwrap();
+        let [HistoryEntry::User { text, pictures, .. }] = entries.as_slice() else {
+            panic!("entradas inesperadas: {entries:?}");
+        };
+        assert_eq!((text.as_str(), pictures.len()), ("mira", 1));
     }
 }

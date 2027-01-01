@@ -13,19 +13,31 @@ use serde_json::Value;
 use smol::channel::{self, Receiver};
 
 use crate::{
-    protocol::{self, Event},
-    usage::Usage,
+    process,
+    protocol::{self, Event, Query},
 };
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Tiempo máximo para consultar el uso; lo normal es que tarde uno o dos segundos.
-const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Tiempo máximo de una consulta suelta; lo normal es que tarde uno o dos segundos.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct Session {
     child: Child,
     /// Al soltarlo se cierra la entrada de Claude Code.
     outgoing: Option<mpsc::Sender<Value>>,
     next_request: u64,
+}
+
+/// Cómo arrancar Claude Code. Lo que falta lo decide su propia configuración.
+#[derive(Default)]
+pub struct Options {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Modo de permisos; sin indicar, el manual.
+    pub mode: Option<String>,
+    /// Otras carpetas a las que Claude puede acceder.
+    pub extra_folders: Vec<PathBuf>,
+    pub resume: Option<Resume>,
 }
 
 /// Chat anterior con el que se continúa.
@@ -48,31 +60,39 @@ fn find_claude() -> Option<PathBuf> {
 /// `claude` listo para hablar por líneas de JSON y sin abrir una consola.
 fn claude_command() -> Result<Command, String> {
     let claude = find_claude().ok_or("No encuentro «claude». Instala Claude Code y vuelve a intentarlo.")?;
-    let mut command = Command::new(claude);
+    let mut command = process::hidden(claude);
     command
         .args(["--print", "--verbose"])
         .args(["--input-format", "stream-json", "--output-format", "stream-json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     Ok(command)
 }
 
-/// Consulta el uso del plan con un proceso breve, para cuando no hay ningún chat en marcha.
-/// Bloquea hasta tener la respuesta: hay que llamarla fuera del hilo de la interfaz.
-pub fn fetch_usage() -> Option<Usage> {
+/// Chat guardado sobre el que se consulta.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedChat {
+    pub folder: PathBuf,
+    pub id: String,
+}
+
+/// Hace consultas con un proceso breve, para cuando no hay ningún chat en marcha. Con `chat`, las
+/// contesta como si se hubiera reanudado, pero sin escribir en su registro.
+/// Bloquea hasta tener las respuestas: hay que llamarla fuera del hilo de la interfaz.
+pub fn fetch(queries: &[Query], chat: Option<&SavedChat>) -> Vec<Event> {
+    try_fetch(queries, chat).unwrap_or_default()
+}
+
+fn try_fetch(queries: &[Query], chat: Option<&SavedChat>) -> Option<Vec<Event>> {
     let mut command = claude_command().ok()?;
     command
         // No deja un chat vacío en el historial ni arranca servidores MCP o hooks.
         .args(["--no-session-persistence", "--strict-mcp-config"])
         .args(["--settings", r#"{"disableAllHooks":true}"#])
         .stderr(Stdio::null());
-    if let Some(home) = std::env::home_dir() {
+    if let Some(chat) = chat {
+        command.args(["--resume", &chat.id]).current_dir(&chat.folder);
+    } else if let Some(home) = std::env::home_dir() {
         command.current_dir(home);
     }
     let mut child = command.spawn().ok()?;
@@ -81,17 +101,24 @@ pub fn fetch_usage() -> Option<Usage> {
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             for event in protocol::parse_line(&line) {
-                if let Event::Usage(usage) = event {
-                    let _ = answer.send(usage);
-                }
+                let _ = answer.send(event);
             }
         }
     });
-    let sent = writeln!(stdin, "{}", protocol::usage_request(0)).and_then(|()| stdin.flush());
-    let usage = sent.ok().and_then(|()| incoming.recv_timeout(USAGE_TIMEOUT).ok()).flatten();
+    let mut events = Vec::new();
+    // De una en una: cada consulta da un solo evento, y así se sabe cuándo han llegado todas.
+    for query in queries {
+        if writeln!(stdin, "{}", protocol::query(0, query)).and_then(|()| stdin.flush()).is_err() {
+            break;
+        }
+        match incoming.recv_timeout(QUERY_TIMEOUT) {
+            Ok(event) => events.push(event),
+            Err(_) => break,
+        }
+    }
     drop(stdin);
     wait_or_kill(&mut child);
-    usage
+    Some(events)
 }
 
 /// Espera a que el proceso salga por su cuenta y, si no lo hace, lo cierra.
@@ -108,25 +135,25 @@ fn wait_or_kill(child: &mut Child) {
 }
 
 impl Session {
-    pub fn start(
-        folder: &Path,
-        model: Option<&str>,
-        resume: Option<&Resume>,
-    ) -> Result<(Self, Receiver<Event>), String> {
+    pub fn start(folder: &Path, options: &Options) -> Result<(Self, Receiver<Event>), String> {
         let mut command = claude_command()?;
         command
             .arg("--include-partial-messages")
             .args(["--permission-prompt-tool", "stdio"])
-            // Siempre en modo manual, aunque la configuración global use otro.
-            .args(["--permission-mode", "default"])
-            // Esta herramienta necesita una interfaz de preguntas que aún no existe.
-            .args(["--disallowedTools", "AskUserQuestion"])
+            // Manual salvo que se elija otro en la ventana, aunque la configuración global diga otra cosa.
+            .args(["--permission-mode", options.mode.as_deref().unwrap_or("default")])
             .current_dir(folder)
             .stderr(Stdio::piped());
-        if let Some(model) = model {
+        if let Some(model) = &options.model {
             command.args(["--model", model]);
         }
-        if let Some(resume) = resume {
+        if let Some(effort) = &options.effort {
+            command.args(["--effort", effort]);
+        }
+        for folder in &options.extra_folders {
+            command.arg("--add-dir").arg(folder);
+        }
+        if let Some(resume) = &options.resume {
             command.args(["--resume", &resume.id]);
             if resume.fork {
                 command.arg("--fork-session");
@@ -180,10 +207,10 @@ impl Session {
         self.send(protocol::interrupt(&format!("interrupt-{}", self.next_request)));
     }
 
-    /// La respuesta llega como [`Event::Usage`].
-    pub fn request_usage(&mut self) {
+    /// La respuesta llega como un evento más.
+    pub fn ask(&mut self, query: &Query) {
         self.next_request += 1;
-        self.send(protocol::usage_request(self.next_request));
+        self.send(protocol::query(self.next_request, query));
     }
 }
 
@@ -200,33 +227,44 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// Necesita Claude Code con la sesión iniciada: `cargo test -p agent-lite-core -- --ignored`.
     #[test]
     #[ignore = "usa la cuenta real"]
-    fn fetches_the_usage_of_the_account() {
-        let start = std::time::Instant::now();
-        let usage = super::fetch_usage().expect("sin datos de uso");
-        println!("{usage:?} en {:?}", start.elapsed());
-        for limit in [usage.five_hour, usage.week].into_iter().flatten() {
-            println!("{} % hasta {:?}", limit.percent, limit.reset_label());
-        }
+    fn fetches_everything_without_a_chat() {
+        let events = fetch(&[Query::Info, Query::Applied, Query::Usage], None);
+        let [Event::Info(info), Event::Applied(applied), Event::Usage(Some(usage))] = events.as_slice()
+        else {
+            panic!("respuestas inesperadas: {events:?}");
+        };
+        assert!(!info.models.is_empty() && !info.commands.is_empty());
+        assert!(!applied.model.is_empty());
+        assert!(usage.five_hour.is_some() || usage.week.is_some());
     }
 
     /// Sin enviar ningún mensaje al modelo, así que no gasta límite.
     #[test]
     #[ignore = "usa la cuenta real"]
-    fn a_running_session_answers_with_the_usage() {
-        let (mut session, incoming) = super::Session::start(&std::env::temp_dir(), None, None).unwrap();
-        session.request_usage();
-        let usage = smol::block_on(async {
+    fn a_running_session_changes_mode_and_effort() {
+        let (mut session, incoming) = Session::start(&std::env::temp_dir(), &Options::default()).unwrap();
+        let changes = [Query::Info, Query::SetEffort("low".into()), Query::SetMode("plan".into())];
+        for query in changes.iter().chain(&[Query::Applied, Query::Context]) {
+            session.ask(query);
+        }
+        let (mut mode, mut effort) = (None, None);
+        let context = smol::block_on(async {
             loop {
                 match incoming.recv().await.expect("la sesión se ha cerrado") {
-                    super::Event::Usage(usage) => break usage,
-                    super::Event::Exited { detail } => panic!("la sesión se ha cerrado: {detail}"),
+                    Event::Mode(name) => mode = Some(name),
+                    Event::Applied(applied) => effort = applied.effort,
+                    Event::Context(context) => break context,
+                    Event::Exited { detail } => panic!("la sesión se ha cerrado: {detail}"),
                     _ => {}
                 }
             }
         });
-        assert!(usage.is_some());
+        assert_eq!((mode.as_deref(), effort.as_deref()), (Some("plan"), Some("low")));
+        assert!(context.is_some_and(|context| context.limit > 0));
     }
 }

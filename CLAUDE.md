@@ -28,11 +28,19 @@ cargo build --release                        # target\release\agent-lite.exe
 | `core/src/protocol.rs` | Traduce los mensajes `stream-json` a `Event` y crea las respuestas |
 | `core/src/session.rs` | Proceso de `claude`, con lectura y escritura en hilos; consulta suelta del uso |
 | `core/src/history.rs` | Lista y carga los chats de `~/.claude/projects` |
-| `core/src/usage.rs` | Interpreta la respuesta de `get_usage` |
+| `core/src/activity.rs` | Herramientas usadas: resumen, resultado, imágenes y líneas cambiadas |
+| `core/src/info.rs`, `core/src/usage.rs` | Modelos, comandos, ajustes en uso y contexto; límites del plan |
+| `core/src/git.rs`, `core/src/settings.rs` | Rama y cambios sin confirmar; preferencias en disco |
 | `core/src/search.rs`, `core/src/trail.rs` | Comparación de textos del buscador; recorrido de las flechas |
-| `src/chat.rs` | Vista principal y todo el estado: eventos, permisos, barra de título y cuadro de mensaje |
+| `src/chat.rs` | Todo el estado: eventos, envío, navegación y disposición de las columnas |
+| `src/transcript.rs` | Entradas de la conversación y cómo se dibujan |
+| `src/composer.rs` | Cuadro de mensaje y lo que ofrece cada uno de sus menús |
+| `src/menu.rs` | Menús propios del cuadro: valor a la derecha, números, buscador y un nivel de submenú |
+| `src/request.rs` | Permisos, planes y preguntas en espera |
+| `src/panel.rs`, `src/details.rs` | Columnas de la derecha: cambios y archivos; entorno del chat |
 | `src/sidebar.rs`, `src/usage_meter.rs` | Barra lateral y su pie |
 | `src/smooth_scroll.rs` | Reparte cada salto de la rueda en pasos de píxeles que reenvía a la ventana |
+| `src/icons.rs` | Tamaños de los iconos y los que no trae el paquete básico; usar su `icon_button` |
 | `src/palette.rs` | Todos los colores y su traslado al tema de los componentes |
 
 ## Seguridad: no romper
@@ -40,7 +48,10 @@ cargo build --release                        # target\release\agent-lite.exe
 - El permiso muestra la petición completa, sin recortar ni omitir campos, y con los caracteres invisibles
   a la vista (`permission_detail`).
 - Los botones del permiso ignoran los clics durante `READ_DELAY`, también al pasar al siguiente.
-- `claude` arranca siempre con `--permission-mode default`.
+- El modo de permisos vuelve a manual en cada chat y no se guarda. No se ofrece `bypassPermissions`.
+- El plan de `ExitPlanMode` se muestra con formato, pero cualquier otro campo de la petición va debajo, tal cual.
+- Los enlaces a archivos se abren en el panel, nunca con el programa del sistema.
+- Git se consulta sin `fsmonitor`, `ext-diff` ni `textconv`: un repositorio ajeno podría ejecutar programas.
 - Solo se cargan imágenes incrustadas: una remota podría sacar datos.
 - No leer ni guardar credenciales. Lo que dependa de la cuenta se le pide a `claude`.
 - Un chat abierto en otro proceso se continúa con `--fork-session`: dos procesos estropearían el registro.
@@ -48,9 +59,15 @@ cargo build --release                        # target\release\agent-lite.exe
 ## Trampas
 
 - El formato de Claude Code cambia entre versiones: lo que no se reconoce se omite, sin fallar.
+- Modelo, modo, esfuerzo y contexto van por `control_request` (`Query`) y no gastan límite. El prefijo del
+  identificador dice a qué contesta cada respuesta.
+- El contexto de un chat guardado se pide con `--resume` y `--no-session-persistence`: sin lo segundo, Claude Code
+  escribiría en su registro.
 - Hay que contestar toda `control_request`, aunque sea con un error; si no, Claude se queda esperando.
 - Soltar una `Session` puede bloquear hasta 3 s: se hace en segundo plano, con `close_session`.
 - `gpui-kit` está fijado a una versión exacta porque su API cambia entre versiones.
+- Si cambia la altura de una entrada de la lista, hay que llamar a `remeasure`.
+- Las imágenes descodificadas no se liberan solas: `reset` llama a `remove_asset`.
 - `KeyBinding::new` falla al arrancar, no al compilar, si el atajo no es válido. El alias
   `secondary-` no sirve ahí.
 - Los botones de la barra de título necesitan `occlude()`; sin él, Windows arrastra la ventana.

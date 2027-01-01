@@ -1,11 +1,51 @@
 //! Mensajes JSON (uno por línea) que se intercambian con `claude --print` en modo `stream-json`.
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
 
-use crate::usage::{self, Usage};
+use crate::{
+    activity::{self, Picture, ToolResult},
+    info::{self, Applied, ContextUsage, Info},
+    usage::{self, Usage},
+};
 
-/// Distingue la respuesta sobre el uso de las demás respuestas de control.
-const USAGE_PREFIX: &str = "usage-";
+/// Petición a Claude Code que no pasa por el modelo, así que no gasta límite.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Query {
+    /// Modelos y comandos disponibles.
+    Info,
+    /// Modelo y esfuerzo en uso.
+    Applied,
+    Usage,
+    Context,
+    SetMode(String),
+    SetModel(String),
+    SetEffort(String),
+}
+
+impl Query {
+    /// Principio del identificador: la respuesta lo devuelve y dice a qué petición contesta.
+    fn prefix(&self) -> &'static str {
+        match self {
+            Query::Info => "info",
+            Query::Applied => "applied",
+            Query::Usage => "usage",
+            Query::Context => "context",
+            Query::SetMode(_) => "mode",
+            Query::SetModel(_) => "model",
+            Query::SetEffort(_) => "effort",
+        }
+    }
+}
+
+/// Pregunta con opciones que hace Claude con `AskUserQuestion`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    pub text: String,
+    pub multiple: bool,
+    /// Etiqueta y explicación.
+    pub options: Vec<(String, String)>,
+}
 
 /// Petición de permiso que Claude Code deja en espera hasta que se responde.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,18 +60,17 @@ pub enum Event {
     Ready {
         model: String,
         session_id: String,
+        mode: String,
     },
+    /// Cambió el modo de permisos, también si lo cambia Claude al aprobar un plan.
+    Mode(String),
     TextDelta(String),
     ToolUse {
         id: String,
         name: String,
         input: Value,
     },
-    ToolResult {
-        id: String,
-        is_error: bool,
-        text: String,
-    },
+    ToolResult(ToolResult),
     Permission(PermissionRequest),
     PermissionCancelled {
         request_id: String,
@@ -43,6 +82,11 @@ pub enum Event {
     },
     /// Sin datos si la cuenta no tiene límites de plan o no se han podido consultar.
     Usage(Option<Usage>),
+    Info(Info),
+    Applied(Applied),
+    Context(Option<ContextUsage>),
+    /// Claude Code no aceptó un cambio de modo, modelo o esfuerzo.
+    ChangeRejected(String),
     TurnEnded {
         error: Option<String>,
     },
@@ -53,17 +97,6 @@ pub enum Event {
 
 fn text_of(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
-}
-
-/// El contenido de un resultado puede ser un texto o una lista de bloques.
-fn content_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => {
-            blocks.iter().filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n")
-        }
-        _ => String::new(),
-    }
 }
 
 /// Convierte una línea en eventos. Lo que no se reconoce se ignora: el formato crece con cada versión.
@@ -78,7 +111,11 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         "system" if message["subtype"] == "init" => vec![Event::Ready {
             model: text_of(&message["model"]),
             session_id: text_of(&message["session_id"]),
+            mode: text_of(&message["permissionMode"]),
         }],
+        "system" if message["subtype"] == "status" && message["permissionMode"].is_string() => {
+            vec![Event::Mode(text_of(&message["permissionMode"]))]
+        }
         "stream_event" if !from_subagent => {
             let event = &message["event"];
             if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta" {
@@ -94,13 +131,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 input: block["input"].clone(),
             })
             .collect(),
-        "user" if !from_subagent => blocks(&message, "tool_result")
-            .map(|block| Event::ToolResult {
-                id: text_of(&block["tool_use_id"]),
-                is_error: block["is_error"].as_bool().unwrap_or(false),
-                text: content_text(&block["content"]),
-            })
-            .collect(),
+        "user" if !from_subagent => activity::results(&message).into_iter().map(Event::ToolResult).collect(),
         "control_request" => {
             let request_id = text_of(&message["request_id"]);
             let request = &message["request"];
@@ -119,10 +150,18 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         }
         "control_response" => {
             let response = &message["response"];
-            if response["request_id"].as_str().is_some_and(|id| id.starts_with(USAGE_PREFIX)) {
-                vec![Event::Usage(usage::parse(&response["response"]))]
-            } else {
-                Vec::new()
+            let failed = response["subtype"] == "error";
+            let kind = response["request_id"].as_str().and_then(|id| id.split('-').next());
+            let body = &response["response"];
+            match kind.unwrap_or_default() {
+                "usage" => vec![Event::Usage(usage::parse(body))],
+                "context" => vec![Event::Context(info::parse_context(body))],
+                "info" if !failed => vec![Event::Info(info::parse_info(body))],
+                "applied" => info::parse_applied(body).map(Event::Applied).into_iter().collect(),
+                "mode" | "model" | "effort" if failed => {
+                    vec![Event::ChangeRejected(text_of(&response["error"]))]
+                }
+                _ => Vec::new(),
             }
         }
         "result" => {
@@ -142,8 +181,25 @@ fn blocks<'a>(message: &'a Value, kind: &'static str) -> impl Iterator<Item = &'
     message["message"]["content"].as_array().into_iter().flatten().filter(move |block| block["type"] == kind)
 }
 
-pub fn user_message(text: &str) -> Value {
-    json!({ "type": "user", "message": { "role": "user", "content": text } })
+/// Mensaje de la persona. Los PDF se envían como documentos; lo demás, como imágenes.
+pub fn user_message(text: &str, pictures: &[Picture]) -> Value {
+    let mut content: Vec<Value> = pictures
+        .iter()
+        .map(|picture| {
+            let kind = if picture.mime == "application/pdf" { "document" } else { "image" };
+            let data = BASE64_STANDARD.encode(&picture.bytes);
+            json!({ "type": kind, "source": { "type": "base64", "media_type": picture.mime, "data": data } })
+        })
+        .collect();
+    let content = if content.is_empty() {
+        json!(text)
+    } else {
+        if !text.is_empty() {
+            content.push(json!({ "type": "text", "text": text }));
+        }
+        json!(content)
+    };
+    json!({ "type": "user", "message": { "role": "user", "content": content } })
 }
 
 pub fn interrupt(request_id: &str) -> Value {
@@ -154,13 +210,57 @@ pub fn interrupt(request_id: &str) -> Value {
     })
 }
 
-/// Pide el uso del plan. No envía nada al modelo, así que no gasta límite.
-pub fn usage_request(number: u64) -> Value {
+pub fn query(number: u64, query: &Query) -> Value {
+    let request = match query {
+        Query::Info => json!({ "subtype": "initialize" }),
+        Query::Applied => json!({ "subtype": "get_settings" }),
+        // Sin el análisis de los chats guardados, que es lento y aquí no se usa.
+        Query::Usage => json!({ "subtype": "get_usage", "skip_behaviors": true }),
+        Query::Context => json!({ "subtype": "get_context_usage", "detail": "summary" }),
+        Query::SetMode(mode) => json!({ "subtype": "set_permission_mode", "mode": mode }),
+        Query::SetModel(model) => json!({ "subtype": "set_model", "model": model }),
+        Query::SetEffort(effort) => {
+            json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": effort } })
+        }
+    };
     json!({
         "type": "control_request",
-        "request_id": format!("{USAGE_PREFIX}{number}"),
-        // Sin el análisis de los chats guardados, que es lento y aquí no se usa.
-        "request": { "subtype": "get_usage", "skip_behaviors": true }
+        "request_id": format!("{}-{number}", query.prefix()),
+        "request": request
+    })
+}
+
+/// Preguntas de una petición de `AskUserQuestion`. Vacío si no se entienden.
+pub fn questions(request: &PermissionRequest) -> Vec<Question> {
+    if request.tool != "AskUserQuestion" {
+        return Vec::new();
+    }
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    list(&request.input["questions"])
+        .iter()
+        .map(|question| Question {
+            text: text_of(&question["question"]),
+            multiple: question["multiSelect"] == true,
+            options: list(&question["options"])
+                .iter()
+                .map(|option| (text_of(&option["label"]), text_of(&option["description"])))
+                .collect(),
+        })
+        .filter(|question| !question.text.is_empty() && !question.options.is_empty())
+        .collect()
+}
+
+/// Contesta las preguntas; cada respuesta va con el texto de su pregunta.
+pub fn question_response(request: &PermissionRequest, answers: &[(String, String)]) -> Value {
+    let mut input = request.input.clone();
+    input["answers"] = answers.iter().map(|(question, answer)| (question.clone(), json!(answer))).collect();
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request.request_id,
+            "response": { "behavior": "allow", "updatedInput": input }
+        }
     })
 }
 
@@ -185,22 +285,6 @@ pub fn unsupported_response(request_id: &str, subtype: &str) -> Value {
             "error": format!("agent-lite no admite «{subtype}»")
         }
     })
-}
-
-/// Una línea para el historial: la herramienta y su dato principal.
-pub fn tool_summary(name: &str, input: &Value) -> String {
-    let main = ["command", "file_path", "path", "pattern", "url", "query", "description"]
-        .iter()
-        .find_map(|key| input[*key].as_str());
-    match main {
-        Some(value) => {
-            let line = value.lines().next().unwrap_or_default();
-            let short: String = line.chars().take(120).collect();
-            let more = if short.len() < value.trim_end().len() { "…" } else { "" };
-            format!("{name}  {short}{more}")
-        }
-        None => name.to_string(),
-    }
 }
 
 /// Texto completo de lo que se va a aprobar. No recorta ni omite ningún campo: decidir sobre
@@ -280,7 +364,7 @@ mod tests {
 
     #[test]
     fn tells_usage_from_other_answers() {
-        let id = usage_request(1)["request_id"].as_str().unwrap().to_string();
+        let id = query(1, &Query::Usage)["request_id"].as_str().unwrap().to_string();
         let answer = json!({ "type": "control_response", "response": {
             "subtype": "success", "request_id": id,
             "response": { "rate_limits": { "five_hour": { "utilization": 5 } } },
@@ -292,6 +376,49 @@ mod tests {
         let other =
             r#"{"type":"control_response","response":{"subtype":"success","request_id":"interrupt-1"}}"#;
         assert!(parse_line(other).is_empty());
+    }
+
+    #[test]
+    fn reports_mode_changes_and_rejections() {
+        let status = r#"{"type":"system","subtype":"status","status":null,"permissionMode":"plan"}"#;
+        assert_eq!(parse_line(status), [Event::Mode("plan".into())]);
+        assert!(parse_line(r#"{"type":"system","subtype":"status","status":"compacting"}"#).is_empty());
+        let id = query(4, &Query::SetMode("auto".into()))["request_id"].clone();
+        let error = json!({ "type": "control_response", "response": {
+            "subtype": "error", "request_id": id, "error": "no disponible",
+        }});
+        assert_eq!(parse_line(&error.to_string()), [Event::ChangeRejected("no disponible".into())]);
+    }
+
+    #[test]
+    fn answers_questions_by_their_text() {
+        let request = PermissionRequest {
+            request_id: "q".into(),
+            tool: "AskUserQuestion".into(),
+            input: json!({ "questions": [{ "question": "¿Cuál?", "options": [
+                { "label": "A", "description": "una" }, { "label": "B" },
+            ]}]}),
+        };
+        let asked = questions(&request);
+        assert_eq!((asked.len(), asked[0].options.len(), asked[0].multiple), (1, 2, false));
+        let answer = question_response(&request, &[("¿Cuál?".into(), "A".into())]);
+        let input = &answer["response"]["response"]["updatedInput"];
+        assert_eq!(input["answers"]["¿Cuál?"], "A");
+        assert!(input["questions"].is_array());
+        assert!(questions(&PermissionRequest { tool: "Bash".into(), ..request }).is_empty());
+    }
+
+    #[test]
+    fn sends_pictures_before_the_text() {
+        assert_eq!(user_message("hola", &[])["message"]["content"], "hola");
+        let pdf = Picture { mime: "application/pdf".into(), bytes: b"hola".to_vec() };
+        let message = user_message("mira", &[pdf]);
+        let content = &message["message"]["content"];
+        assert_eq!(
+            (&content[0]["type"], &content[0]["source"]["data"]),
+            (&json!("document"), &json!("aG9sYQ=="))
+        );
+        assert_eq!(content[1]["text"], "mira");
     }
 
     #[test]
@@ -311,11 +438,5 @@ mod tests {
         assert!(detail.contains(&long));
         assert!(detail.contains("timeout: 5"));
         assert!(detail.contains("a⟨U+202E⟩b⟨U+001B⟩"));
-    }
-
-    #[test]
-    fn summary_marks_hidden_lines() {
-        assert_eq!(tool_summary("Bash", &json!({ "command": "ls\nrm x" })), "Bash  ls…");
-        assert_eq!(tool_summary("Bash", &json!({ "command": "ls" })), "Bash  ls");
     }
 }

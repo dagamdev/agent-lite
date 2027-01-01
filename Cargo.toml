@@ -15,7 +15,8 @@ members = ["core"]
 [dependencies]
 agent-lite-core = { path = "core" }
 # GPUI cambia entre versiones: se fija la versión exacta.
-gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+serde_json = "1"
 
 [build-dependencies]
 embed-resource = "3"
