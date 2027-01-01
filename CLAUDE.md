@@ -26,8 +26,9 @@ cargo build --release                        # target\release\agent-lite.exe
 | Archivo | Contenido |
 |---|---|
 | `core/src/protocol.rs` | Traduce los mensajes `stream-json` a `Event` y crea las respuestas |
+| `core/src/app_tools.rs` | Herramientas propias que se ofrecen a Claude: mover el chat a otra carpeta |
 | `core/src/session.rs` | Proceso de `claude`, con lectura y escritura en hilos; consulta suelta del uso |
-| `core/src/history.rs` | Lista y carga los chats de `~/.claude/projects` |
+| `core/src/history.rs` | Lista, carga, mueve y elimina los chats de `~/.claude/projects` |
 | `core/src/activity.rs` | Herramientas usadas: resumen, resultado, imágenes y líneas cambiadas |
 | `core/src/info.rs`, `core/src/usage.rs` | Modelos, comandos, ajustes en uso y contexto; límites del plan |
 | `core/src/git.rs`, `core/src/settings.rs` | Rama y cambios sin confirmar; preferencias en disco |
@@ -39,8 +40,9 @@ cargo build --release                        # target\release\agent-lite.exe
 | `src/request.rs` | Permisos, planes y preguntas en espera |
 | `src/panel.rs`, `src/details.rs` | Columnas de la derecha: cambios y archivos; entorno del chat |
 | `src/sidebar.rs`, `src/usage_meter.rs` | Barra lateral y su pie |
+| `src/scroll_area.rs` | Zona con barra de desplazamiento; usarla en vez de `overflow_y_scrollbar`, que no la muestra con la rueda |
 | `src/smooth_scroll.rs` | Reparte cada salto de la rueda en pasos de píxeles que reenvía a la ventana |
-| `src/icons.rs` | Tamaños de los iconos y los que no trae el paquete básico; usar su `icon_button` |
+| `src/icons.rs` | Tamaños de los iconos y los que no trae el paquete básico; usar sus `button` e `icon_button`, que ponen el cursor de la mano |
 | `src/palette.rs` | Todos los colores y su traslado al tema de los componentes |
 
 ## Seguridad: no romper
@@ -51,6 +53,8 @@ cargo build --release                        # target\release\agent-lite.exe
 - El modo de permisos vuelve a manual en cada chat y no se guarda. No se ofrece `bypassPermissions`.
 - El plan de `ExitPlanMode` se muestra con formato, pero cualquier otro campo de la petición va debajo, tal cual.
 - Los enlaces a archivos se abren en el panel, nunca con el programa del sistema.
+- `change_directory` no pasa por los permisos de Claude Code: la ventana tiene que preguntar siempre. Solo admite
+  carpetas de este equipo, porque consultar una de red envía las credenciales de Windows.
 - Git se consulta sin `fsmonitor`, `ext-diff` ni `textconv`: un repositorio ajeno podría ejecutar programas.
 - Solo se cargan imágenes incrustadas: una remota podría sacar datos.
 - No leer ni guardar credenciales. Lo que dependa de la cuenta se le pide a `claude`.
@@ -64,6 +68,9 @@ cargo build --release                        # target\release\agent-lite.exe
 - El contexto de un chat guardado se pide con `--resume` y `--no-session-persistence`: sin lo segundo, Claude Code
   escribiría en su registro.
 - Hay que contestar toda `control_request`, aunque sea con un error; si no, Claude se queda esperando.
+- Las herramientas propias se anuncian en el primer `initialize` (`Query::Start`) y sus llamadas llegan como
+  `mcp_message`. En las consultas sueltas se usa `Query::Info`, porque nadie contestaría esos mensajes.
+- Un chat se mueve con su proceso cerrado: se cambia de sitio su registro y se le añade `relocated`.
 - Soltar una `Session` puede bloquear hasta 3 s: se hace en segundo plano, con `close_session`.
 - `gpui-kit` está fijado a una versión exacta porque su API cambia entre versiones.
 - Si cambia la altura de una entrada de la lista, hay que llamar a `remeasure`.

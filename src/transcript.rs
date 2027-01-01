@@ -213,6 +213,7 @@ fn thumbnail(
         .aria_label("Abrir imagen")
         .flex_shrink_0()
         .cursor_pointer()
+        .hover(|style| style.opacity(0.8))
         .child(img(picture.clone()).h(height).max_w(max_width).rounded_lg().object_fit(ObjectFit::Contain))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();

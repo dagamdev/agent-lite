@@ -16,7 +16,6 @@ use gpui_kit::{
         Icon, Sizable as _, h_flex,
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-        scroll::ScrollableElement as _,
         tooltip::Tooltip,
         v_flex,
     },
@@ -28,6 +27,7 @@ use crate::{
     chat::Chat,
     icons::{self, IconName, icon, icon_button},
     palette,
+    scroll_area::scroll_area,
 };
 
 pub const WIDTH: f32 = 300.;
@@ -40,6 +40,8 @@ const MAX_RESULTS: usize = 50;
 const NO_FOLDER: &str = "Sin carpeta";
 
 const PINNED: &str = "Fijados";
+/// Chats que solo se pueden leer. No confundir con `NO_FOLDER`, los que no son de ningún proyecto.
+const ORPHANS: &str = "Carpeta no encontrada";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Opciones de «Última actividad», en días.
 const PERIODS: [(u64, &str); 4] =
@@ -49,12 +51,9 @@ struct Group {
     title: SharedString,
     /// Solo si el grupo es una carpeta.
     folder: Option<PathBuf>,
-    /// La carpeta se movió o se borró: el chat se puede leer, pero no continuar.
-    missing: bool,
     sessions: Vec<SessionInfo>,
 }
 
-#[derive(Default)]
 pub struct Sidebar {
     /// Todos los chats, del más reciente al más antiguo.
     sessions: Vec<SessionInfo>,
@@ -89,6 +88,19 @@ pub fn folder_name(folder: &std::path::Path) -> SharedString {
     }
 }
 
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self {
+            sessions: Vec::new(),
+            groups: Vec::new(),
+            // Empieza plegado: son chats que ya no se usan.
+            closed: HashSet::from([ORPHANS.into()]),
+            expanded: HashSet::new(),
+            query: String::new(),
+        }
+    }
+}
+
 impl Sidebar {
     /// Recibe los chats del más reciente al más antiguo.
     pub fn set_sessions(&mut self, sessions: Vec<SessionInfo>, settings: &Settings) {
@@ -96,7 +108,8 @@ impl Sidebar {
         self.rebuild(settings);
     }
 
-    /// Reparte los chats según las preferencias. Los fijados van siempre arriba y sin filtrar.
+    /// Reparte los chats según las preferencias. Los fijados van siempre arriba y sin filtrar; los que se
+    /// quedaron sin carpeta, abajo.
     pub fn rebuild(&mut self, settings: &Settings) {
         let (pinned, mut rest): (Vec<_>, Vec<_>) =
             self.sessions.iter().cloned().partition(|session| settings.pinned.contains(&session.id));
@@ -109,7 +122,9 @@ impl Sidebar {
             rest.sort_by_cached_key(|session| search::fold(&session.title));
         }
 
-        let group = |title: SharedString, sessions| Group { title, folder: None, missing: false, sessions };
+        let (orphans, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|session| session.orphan);
+
+        let group = |title: SharedString, sessions| Group { title, folder: None, sessions };
         let mut groups: Vec<Group> = Vec::new();
         match settings.group_by {
             GroupBy::Folder => {
@@ -124,15 +139,14 @@ impl Sidebar {
                         Some(group) => group.sessions.push(session),
                         None => groups.push(Group {
                             title: folder_name(&session.folder),
-                            missing: !scratch && !session.folder.is_dir(),
                             folder: (!scratch).then(|| session.folder.clone()),
                             sessions: vec![session],
                         }),
                     }
                 }
-                // Por orden alfabético y, al final, las carpetas que ya no existen.
+                // Por orden alfabético y, al final, los chats sin proyecto.
                 groups.sort_by_cached_key(|group| {
-                    (group.missing, group.title.as_ref() == NO_FOLDER, group.title.to_lowercase())
+                    (group.title.as_ref() == NO_FOLDER, group.title.to_lowercase())
                 });
             }
             GroupBy::Date => {
@@ -148,6 +162,7 @@ impl Sidebar {
             GroupBy::Nothing => groups.push(group("Chats".into(), rest)),
         }
         groups.insert(0, group(PINNED.into(), pinned));
+        groups.push(group(ORPHANS.into(), orphans));
         groups.retain(|group| !group.sessions.is_empty());
         self.groups = groups;
     }
@@ -156,15 +171,15 @@ impl Sidebar {
         self.sessions.iter().find(|session| session.id == id)
     }
 
-    /// Carpetas usadas hace poco que aún existen.
+    /// Carpetas usadas hace poco.
     pub fn recent_folders(&self, limit: usize) -> Vec<PathBuf> {
         let mut folders: Vec<PathBuf> = Vec::new();
         for session in &self.sessions {
             let folder = &session.folder;
             if folders.len() < limit
+                && !session.orphan
                 && !is_scratch(folder)
                 && !folders.iter().any(|other| same_folder(other, folder))
-                && folder.is_dir()
             {
                 folders.push(folder.clone());
             }
@@ -176,18 +191,22 @@ impl Sidebar {
         self.query = search::fold(text.trim());
     }
 
-    /// Chats que coinciden con la búsqueda, del más reciente al más antiguo.
+    /// Chats que coinciden con la búsqueda, del más reciente al más antiguo. Los que no se pueden continuar van
+    /// al final.
     pub fn results(&self) -> Vec<&SessionInfo> {
         if self.query.is_empty() {
             return Vec::new();
         }
-        self.sessions
+        let mut results: Vec<_> = self
+            .sessions
             .iter()
             .filter(|session| {
                 let text = format!("{} {}", session.title, folder_name(&session.folder));
                 search::matches(&self.query, &text)
             })
-            .collect()
+            .collect();
+        results.sort_by_key(|session| session.orphan);
+        results
     }
 
     fn toggle(set: &mut HashSet<SharedString>, title: &SharedString) {
@@ -262,9 +281,12 @@ impl Sidebar {
                             ),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(
-                v_flex().id("sessions").size_full().px_2().pb_4().children(list).overflow_y_scrollbar(),
-            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(scroll_area("sessions", v_flex().px_2().pb_4().children(list))),
+            )
             .child(footer)
     }
 
@@ -285,18 +307,12 @@ impl Sidebar {
         let rows = results.into_iter().take(MAX_RESULTS).map(|session| {
             let target = session.clone();
             let id = SharedString::from(format!("result-{}", session.id));
-            let content = v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().truncate().child(SharedString::from(session.title.clone())))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette::MUTED))
-                        .child(folder_name(&session.folder)),
-                );
-            session_row(id, session, current == Some(session.id.as_str()), settings, content, cx)
+            let selected = current == Some(session.id.as_str());
+            let mut folder = folder_name(&session.folder);
+            if session.orphan {
+                folder = format!("{folder} · no encontrada").into();
+            }
+            session_row(id, session, selected, settings, title_and_folder(session, folder), cx)
                 .h(px(48.))
                 .on_click(cx.listener(move |chat, _, window, cx| chat.open(target.clone(), window, cx)))
                 .into_any_element()
@@ -368,8 +384,8 @@ impl Sidebar {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette::MUTED))
                     .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(palette::TEXT)))
                     .child(div().min_w_0().truncate().child(group.title.clone()))
-                    .when(group.missing, |header| header.child("(no existe)"))
                     .child(
                         Icon::new(if closed { IconName::ChevronRight } else { IconName::ChevronDown })
                             .xsmall(),
@@ -388,9 +404,15 @@ impl Sidebar {
             .children(group.sessions.iter().take(visible).map(|session| {
                 let selected = current == Some(session.id.as_str());
                 let target = session.clone();
-                let content =
-                    div().flex_1().min_w_0().truncate().child(SharedString::from(session.title.clone()));
+                // En los demás grupos la carpeta ya está en el encabezado, o no importa.
+                let with_folder = group.title.as_ref() == ORPHANS;
+                let content = if with_folder {
+                    title_and_folder(session, folder_name(&session.folder))
+                } else {
+                    div().flex_1().min_w_0().truncate().child(SharedString::from(session.title.clone()))
+                };
                 session_row(session.id.clone().into(), session, selected, settings, content, cx)
+                    .when(with_folder, |row| row.h(px(48.)))
                     .on_click(cx.listener(move |chat, _, window, cx| chat.open(target.clone(), window, cx)))
             }))
             .when(!closed && (hidden > 0 || expanded), |list| {
@@ -412,6 +434,15 @@ impl Sidebar {
     }
 }
 
+/// Título de un chat y, debajo, su carpeta.
+fn title_and_folder(session: &SessionInfo, folder: SharedString) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(div().truncate().child(SharedString::from(session.title.clone())))
+        .child(div().truncate().text_size(px(12.)).text_color(rgb(palette::MUTED)).child(folder))
+}
+
 /// Lo que se puede hacer con un chat guardado.
 pub fn chat_menu(
     session: &SessionInfo,
@@ -420,8 +451,10 @@ pub fn chat_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<> {
     let chat = cx.entity().downgrade();
     let pinned = settings.pinned.contains(&session.id);
-    let (session_id, folder) = (session.id.clone(), session.folder.clone());
+    let (session_id, folder, session) = (session.id.clone(), session.folder.clone(), session.clone());
     move |menu, _, _| {
+        let (deleting, session) = (chat.clone(), session.clone());
+        let (moving, moved_id) = (chat.clone(), session_id.clone());
         let (chat, pinned_id, copied_id) = (chat.clone(), session_id.clone(), session_id.clone());
         let (exists, folder) = (folder.is_dir(), folder.clone());
         menu.item(PopupMenuItem::new(if pinned { "Quitar de fijados" } else { "Fijar" }).on_click(
@@ -434,8 +467,15 @@ pub fn chat_menu(
                 .disabled(!exists)
                 .on_click(move |_, _, cx| cx.reveal_path(&folder)),
         )
+        .item(PopupMenuItem::new("Mover a otra carpeta…").on_click(move |_, window, cx| {
+            let _ = moving.update(cx, |chat, cx| chat.pick_new_folder(moved_id.clone(), window, cx));
+        }))
         .item(PopupMenuItem::new("Copiar el identificador").on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(copied_id.clone()));
+        }))
+        .separator()
+        .item(PopupMenuItem::new("Eliminar").danger().on_click(move |_, window, cx| {
+            let _ = deleting.update(cx, |chat, cx| chat.confirm_delete(session.clone(), window, cx));
         }))
     }
 }

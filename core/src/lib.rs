@@ -1,6 +1,7 @@
 //! Conexión con Claude Code, sin interfaz: así se prueba sin compilar GPUI.
 
 pub mod activity;
+pub mod app_tools;
 pub mod git;
 pub mod history;
 pub mod info;

@@ -108,6 +108,12 @@ impl ToolCall {
         if self.is_command() {
             return text("description").or_else(|| text("command")).unwrap_or_else(|| "Comando".into());
         }
+        if self.name == crate::app_tools::move_tool() {
+            return text("path").map_or_else(
+                || "Propuso mover el chat".into(),
+                |path| format!("Propuso mover el chat a {path}"),
+            );
+        }
         match (self.name.as_str(), self.file()) {
             ("Read", Some(file)) => format!("Leyó {file}"),
             ("Write", Some(file)) if self.patches.iter().any(|patch| patch.created) => {
@@ -165,6 +171,7 @@ pub fn summary(calls: &[ToolCall]) -> String {
         Search,
         Web,
         Agent,
+        Move,
         Other(String),
     }
     let mut groups: Vec<(Kind, usize, Vec<String>)> = Vec::new();
@@ -178,6 +185,7 @@ pub fn summary(calls: &[ToolCall]) -> String {
             "Grep" | "Glob" | "LS" => Kind::Search,
             "WebSearch" | "WebFetch" => Kind::Web,
             "Agent" | "Task" => Kind::Agent,
+            name if name == crate::app_tools::move_tool() => Kind::Move,
             name => Kind::Other(tool_label(name)),
         };
         let index = groups.iter().position(|(other, ..)| *other == kind).unwrap_or_else(|| {
@@ -209,6 +217,7 @@ pub fn summary(calls: &[ToolCall]) -> String {
             Kind::Search => "buscó en los archivos".into(),
             Kind::Web => "consultó la web".into(),
             Kind::Agent => plural(*count, "lanzó un agente", "lanzó # agentes"),
+            Kind::Move => "propuso mover el chat".into(),
             Kind::Other(name) if *count == 1 => format!("usó {name}"),
             Kind::Other(name) => format!("usó {name} {count} veces"),
         })

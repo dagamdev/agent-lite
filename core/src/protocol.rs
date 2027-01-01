@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::{
     activity::{self, Picture, ToolResult},
+    app_tools,
     info::{self, Applied, ContextUsage, Info},
     usage::{self, Usage},
 };
@@ -14,6 +15,8 @@ use crate::{
 pub enum Query {
     /// Modelos y comandos disponibles.
     Info,
+    /// Lo mismo, y además ofrece a Claude las herramientas de la aplicación. Tiene que ser lo primero que se envía.
+    Start,
     /// Modelo y esfuerzo en uso.
     Applied,
     Usage,
@@ -27,7 +30,7 @@ impl Query {
     /// Principio del identificador: la respuesta lo devuelve y dice a qué petición contesta.
     fn prefix(&self) -> &'static str {
         match self {
-            Query::Info => "info",
+            Query::Info | Query::Start => "info",
             Query::Applied => "applied",
             Query::Usage => "usage",
             Query::Context => "context",
@@ -53,6 +56,8 @@ pub struct PermissionRequest {
     pub request_id: String,
     pub tool: String,
     pub input: Value,
+    /// Solo en las herramientas de la aplicación: identificador de la llamada que espera el resultado.
+    pub call: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +79,11 @@ pub enum Event {
     Permission(PermissionRequest),
     PermissionCancelled {
         request_id: String,
+    },
+    /// Mensaje para las herramientas de la aplicación.
+    AppTool {
+        request_id: String,
+        message: Value,
     },
     /// Petición de control que no sabemos atender: hay que contestarla para no bloquear a Claude.
     UnsupportedRequest {
@@ -135,14 +145,17 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         "control_request" => {
             let request_id = text_of(&message["request_id"]);
             let request = &message["request"];
-            if request["subtype"] == "can_use_tool" {
-                vec![Event::Permission(PermissionRequest {
+            match request["subtype"].as_str().unwrap_or_default() {
+                "can_use_tool" => vec![Event::Permission(PermissionRequest {
                     request_id,
                     tool: text_of(&request["tool_name"]),
                     input: request["input"].clone(),
-                })]
-            } else {
-                vec![Event::UnsupportedRequest { request_id, subtype: text_of(&request["subtype"]) }]
+                    call: None,
+                })],
+                "mcp_message" if request["server_name"] == app_tools::SERVER => {
+                    vec![Event::AppTool { request_id, message: request["message"].clone() }]
+                }
+                subtype => vec![Event::UnsupportedRequest { request_id, subtype: subtype.to_string() }],
             }
         }
         "control_cancel_request" => {
@@ -213,6 +226,7 @@ pub fn interrupt(request_id: &str) -> Value {
 pub fn query(number: u64, query: &Query) -> Value {
     let request = match query {
         Query::Info => json!({ "subtype": "initialize" }),
+        Query::Start => json!({ "subtype": "initialize", "sdkMcpServers": [app_tools::SERVER] }),
         Query::Applied => json!({ "subtype": "get_settings" }),
         // Sin el análisis de los chats guardados, que es lento y aquí no se usa.
         Query::Usage => json!({ "subtype": "get_usage", "skip_behaviors": true }),
@@ -265,6 +279,9 @@ pub fn question_response(request: &PermissionRequest, answers: &[(String, String
 }
 
 pub fn permission_response(request: &PermissionRequest, allow: bool) -> Value {
+    if let Some(call) = &request.call {
+        return app_tools::move_response(&request.request_id, call, allow);
+    }
     let body = if allow {
         json!({ "behavior": "allow", "updatedInput": request.input })
     } else {
@@ -305,7 +322,7 @@ pub fn permission_detail(input: &Value) -> String {
 }
 
 /// Hace visibles los caracteres de control y de dirección del texto, que podrían disfrazar un comando.
-fn visible(text: &str) -> String {
+pub fn visible(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\n' | '\t' => c.to_string(),
@@ -350,6 +367,19 @@ mod tests {
         let denied = permission_response(request, false);
         assert_eq!(denied["response"]["response"]["behavior"], "deny");
         assert!(denied["response"]["response"].get("updatedInput").is_none());
+    }
+
+    #[test]
+    fn tells_its_own_tools_from_other_servers() {
+        let request = |server| {
+            json!({ "type": "control_request", "request_id": "r", "request": {
+                "subtype": "mcp_message", "server_name": server, "message": { "method": "ping" } } })
+            .to_string()
+        };
+        let own = Event::AppTool { request_id: "r".into(), message: json!({ "method": "ping" }) };
+        assert_eq!(parse_line(&request(app_tools::SERVER)), [own]);
+        assert!(matches!(parse_line(&request("otro")).as_slice(), [Event::UnsupportedRequest { .. }]));
+        assert_eq!(query(1, &Query::Start)["request"]["sdkMcpServers"], json!([app_tools::SERVER]));
     }
 
     #[test]
@@ -398,6 +428,7 @@ mod tests {
             input: json!({ "questions": [{ "question": "¿Cuál?", "options": [
                 { "label": "A", "description": "una" }, { "label": "B" },
             ]}]}),
+            call: None,
         };
         let asked = questions(&request);
         assert_eq!((asked.len(), asked[0].options.len(), asked[0].multiple), (1, 2, false));

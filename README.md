@@ -20,7 +20,7 @@ inicio de sesión: no pide ni guarda claves.
 - **Imágenes y PDF**: se pegan, se arrastran o se eligen con «+».
 - **Modelo, esfuerzo y permisos**: se cambian sin salir del chat, igual que se ve el contexto ocupado.
 - **Chats anteriores**: la barra lateral muestra también los de la app de Claude y la terminal, y se pueden
-  continuar. Se buscan por título o carpeta, se agrupan, se filtran y se fijan.
+  continuar. Se buscan por título o carpeta, se agrupan, se filtran, se fijan y se eliminan.
 - **Uso del plan y contexto**: un anillo con lo gastado de los límites de 5 horas y semanal, y una barra con lo
   que ocupa cada chat. Al pulsarlos se ve el detalle.
 - **Permisos a la vista**: muestra completo lo que Claude quiere ejecutar o escribir, y no sigue hasta
@@ -69,7 +69,12 @@ tienes de sobra, puedes subir ese número.
 - El uso se consulta al abrir la ventana, después de cada respuesta y al volver a ella si han pasado
   más de 5 minutos. El contexto de un chat guardado se calcula al abrirlo. Ninguna de las dos cosas gasta límite.
 - Un chat abierto en otro programa se continúa en una copia, para no estropear el original.
-- Las carpetas que ya no existen salen al final: sus chats se pueden leer, pero no continuar.
+- Los chats cuya carpeta se movió o se borró van en «Carpeta no encontrada», plegado al final de la lista. Se
+  pueden leer y eliminar; para continuarlos hay que elegirles otra carpeta. Si la suya vuelve a su sitio, el chat
+  también.
+- Si el trabajo es de otra carpeta, Claude puede proponer mover el chat a ella. Siempre se pregunta, también en
+  «Automático», y el cambio se hace al acabar la respuesta. A mano: «⋯» › «Mover a otra carpeta…». Los archivos no
+  se mueven, y el chat se guarda como cuando lo mueve la app de Claude.
 
 ## Privacidad
 

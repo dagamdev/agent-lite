@@ -4,13 +4,13 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     activity::{self, Picture, ToolCall, ToolState},
@@ -24,6 +24,8 @@ const TAIL_BYTES: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
 const TITLE_CHARS: usize = 80;
 /// Título de un mensaje que solo trae imágenes.
 const ONLY_PICTURES: &str = "[imagen]";
+/// Nombre más largo que Claude Code deja entero en `projects`.
+const MAX_PROJECT_NAME: usize = 200;
 /// Imágenes que se conservan de un chat: descodificadas ocupan varios megas cada una.
 const MAX_PICTURES: usize = 24;
 
@@ -34,6 +36,8 @@ pub struct SessionInfo {
     pub folder: PathBuf,
     pub path: PathBuf,
     pub modified: SystemTime,
+    /// Su carpeta se movió o se borró: el chat se puede leer, pero no continuar.
+    pub orphan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,13 +53,16 @@ fn claude_dir() -> Option<PathBuf> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
 }
 
+/// Nombre que da Claude Code a la carpeta donde guarda los chats de un proyecto.
+fn project_name(folder: &Path) -> String {
+    folder.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
 /// Instrucciones (`CLAUDE.md`) y memoria que Claude Code usa en una carpeta, si existen.
 pub fn instructions_and_memory(folder: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     let instructions = [folder.join("CLAUDE.md"), folder.join(".claude").join("CLAUDE.md")];
-    // Claude Code nombra así la carpeta de cada proyecto.
-    let slug: String =
-        folder.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let memory = claude_dir().map(|dir| dir.join("projects").join(slug).join("memory").join("MEMORY.md"));
+    let memory = claude_dir()
+        .map(|dir| dir.join("projects").join(project_name(folder)).join("memory").join("MEMORY.md"));
     (instructions.into_iter().find(|path| path.is_file()), memory.filter(|path| path.is_file()))
 }
 
@@ -66,7 +73,7 @@ pub struct Index {
 }
 
 impl Index {
-    /// Todos los chats, del más reciente al más antiguo.
+    /// Los chats guardados, del más reciente al más antiguo.
     pub fn scan(&mut self) -> Vec<SessionInfo> {
         claude_dir().map(|dir| self.scan_in(&dir.join("projects"))).unwrap_or_default()
     }
@@ -92,8 +99,121 @@ impl Index {
         self.seen = seen;
         let mut sessions: Vec<_> = self.seen.values().filter_map(|(_, _, info)| info.clone()).collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.modified));
+        mark_orphans(&mut sessions);
         sessions
     }
+}
+
+/// Se comprueba en cada lectura, y no se recuerda, porque la carpeta puede reaparecer sin que cambie el registro.
+fn mark_orphans(sessions: &mut [SessionInfo]) {
+    let mut known: HashMap<PathBuf, bool> = HashMap::new();
+    for session in sessions {
+        session.orphan = *known.entry(session.folder.clone()).or_insert_with_key(|folder| !folder.is_dir());
+    }
+}
+
+/// Borra un chat para siempre: su registro y lo que Claude Code guarda aparte con su identificador.
+/// La carpeta en la que trabajaba no se toca.
+pub fn delete(session: &SessionInfo) -> Result<(), String> {
+    // El otro proceso seguiría escribiendo en él.
+    if open_elsewhere().contains(&session.id) {
+        return Err("está abierto en otro programa. Ciérralo ahí y vuelve a intentarlo.".into());
+    }
+    delete_in(claude_dir().as_deref(), session).map_err(|error| error.to_string())
+}
+
+fn delete_in(claude: Option<&Path>, session: &SessionInfo) -> std::io::Result<()> {
+    std::fs::remove_file(&session.path)?;
+    // El nombre sale de un archivo. Uno como `..` llevaría a borrar otra carpeta.
+    if !is_session_id(&session.id) {
+        return Ok(());
+    }
+    let related = ["file-history", "session-env"];
+    let related = claude.into_iter().flat_map(|dir| related.map(|name| dir.join(name).join(&session.id)));
+    // Subagentes y resultados largos de las herramientas.
+    for folder in related.chain([session.path.with_extension("")]) {
+        // Casi nunca están todas, y sin el registro lo que quede ya no se ve.
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    Ok(())
+}
+
+/// Hace que un chat continúe en otra carpeta, igual que la app de Claude: lleva su registro con los demás chats
+/// de esa carpeta y lo apunta en él. Los archivos de las dos carpetas no se tocan.
+pub fn relocate(session: &SessionInfo, folder: &Path) -> Result<(), String> {
+    // El otro proceso seguiría escribiendo en la ruta de antes.
+    if open_elsewhere().contains(&session.id) {
+        return Err("está abierto en otro programa. Ciérralo ahí y vuelve a intentarlo.".into());
+    }
+    if !folder.is_dir() {
+        return Err(format!("la carpeta {} no existe.", folder.display()));
+    }
+    relocate_in(session, folder).map_err(|error| error.to_string())
+}
+
+fn relocate_in(session: &SessionInfo, folder: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let name = project_name(folder);
+    // A partir de aquí Claude Code acorta el nombre a su manera y no encontraría el chat.
+    if name.len() > MAX_PROJECT_NAME {
+        return Err(Error::new(ErrorKind::InvalidInput, "la ruta de la carpeta es demasiado larga."));
+    }
+    if !is_session_id(&session.id) {
+        return Err(Error::new(ErrorKind::InvalidInput, "no se reconoce su identificador."));
+    }
+    let projects = session.path.parent().and_then(Path::parent).ok_or(ErrorKind::NotFound)?;
+    let target = projects.join(name);
+    std::fs::create_dir_all(&target)?;
+    let path = target.join(format!("{}.jsonl", session.id));
+    // Subagentes y resultados largos de las herramientas.
+    let (extras, new_extras) = (session.path.with_extension(""), path.with_extension(""));
+    let moves = path != session.path;
+    if moves && (path.exists() || new_extras.exists()) {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "ya hay un chat con su identificador en esa carpeta.",
+        ));
+    }
+    let has_extras = moves && extras.is_dir();
+    if has_extras {
+        std::fs::rename(&extras, &new_extras)?;
+    }
+    // Si algo falla se deja todo como estaba: el chat no puede quedar repartido entre dos sitios.
+    let undo_extras = |error| {
+        if has_extras {
+            let _ = std::fs::rename(&new_extras, &extras);
+        }
+        error
+    };
+    if moves {
+        std::fs::rename(&session.path, &path).map_err(undo_extras)?;
+    }
+    write_relocation(&path, session, folder).map_err(|error| {
+        if moves {
+            let _ = std::fs::rename(&path, &session.path);
+        }
+        undo_extras(error)
+    })
+}
+
+fn write_relocation(path: &Path, session: &SessionInfo, folder: &Path) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+    let record = json!({ "type": "relocated", "sessionId": session.id, "relocatedCwd": folder });
+    // Si la última línea quedó a medias, el registro iría pegado a ella y no se leería.
+    let mut last = *b"\n";
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let separator = if last == *b"\n" { "" } else { "\n" };
+    file.write_all(format!("{separator}{record}\n").as_bytes())?;
+    // Moverlo no es usarlo: conserva su sitio en la lista.
+    file.set_modified(session.modified)
+}
+
+/// Claude Code usa identificadores UUID.
+fn is_session_id(id: &str) -> bool {
+    id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
 fn read_range(path: &Path, start: u64, length: u64) -> Option<String> {
@@ -148,6 +268,7 @@ fn read_info(path: &Path, modified: SystemTime, size: u64) -> Option<SessionInfo
         folder: relocated.map(PathBuf::from).or(first_folder)?,
         path: path.to_path_buf(),
         modified,
+        orphan: false,
     })
 }
 
@@ -379,6 +500,108 @@ mod tests {
         let sessions = Index::default().scan_in(&projects.0);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "¿Qué tal?");
+    }
+
+    #[test]
+    fn marks_chats_while_their_folder_is_missing() {
+        let projects = TempProjects::new("folders");
+        let folder = projects.0.join("work");
+        let line = serde_json::json!({ "type": "user", "cwd": folder, "message": { "content": "a" } });
+        projects.write("s1", &[&line.to_string()]);
+        let mut index = Index::default();
+        assert!(index.scan_in(&projects.0)[0].orphan);
+        // El registro no cambia, pero la carpeta reaparece.
+        std::fs::create_dir(&folder).unwrap();
+        assert!(!index.scan_in(&projects.0)[0].orphan);
+    }
+
+    #[test]
+    fn deletes_a_chat_and_nothing_else() {
+        let projects = TempProjects::new("delete");
+        let line = r#"{"type":"user","cwd":"/a","message":{"content":"uno"}}"#;
+        let (id, other) = ("00000000-0000-0000-0000-00000000000a", "00000000-0000-0000-0000-00000000000b");
+        for id in [id, other] {
+            projects.write(id, &[line]);
+            std::fs::create_dir_all(projects.0.join("project").join(id).join("subagents")).unwrap();
+            std::fs::create_dir_all(projects.0.join("file-history").join(id)).unwrap();
+        }
+        let mut index = Index::default();
+        let session = index.scan_in(&projects.0).into_iter().find(|session| session.id == id).unwrap();
+        delete_in(Some(&projects.0), &session).unwrap();
+        assert_eq!(index.scan_in(&projects.0).len(), 1);
+        for (id, exists) in [(id, false), (other, true)] {
+            assert_eq!(projects.0.join("project").join(id).exists(), exists);
+            assert_eq!(projects.0.join("file-history").join(id).exists(), exists);
+        }
+        assert!(delete_in(Some(&projects.0), &session).is_err());
+    }
+
+    #[test]
+    fn moves_a_chat_to_another_folder() {
+        let projects = TempProjects::new("relocate");
+        let id = "00000000-0000-0000-0000-00000000000a";
+        let (old, new) = (projects.0.join("old"), projects.0.join("new"));
+        for folder in [&old, &new] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let line = json!({ "type": "user", "cwd": old, "message": { "content": "hola" } }).to_string();
+        let path = projects.write(id, &[&line]);
+        // Una línea a medias, como tras un cierre brusco.
+        std::fs::write(&path, format!("{line}\n{{\"type\":")).unwrap();
+        std::fs::create_dir_all(path.with_extension("").join("subagents")).unwrap();
+
+        let mut index = Index::default();
+        let before = index.scan_in(&projects.0).remove(0);
+        relocate_in(&before, &new).unwrap();
+        let sessions = index.scan_in(&projects.0);
+        assert_eq!(sessions.len(), 1);
+        let after = &sessions[0];
+        assert_eq!((&after.folder, &after.title, after.modified), (&new, &before.title, before.modified));
+        assert_eq!(after.path, projects.0.join(project_name(&new)).join(format!("{id}.jsonl")));
+        assert!(after.path.with_extension("").join("subagents").is_dir());
+        assert!(!path.exists() && !path.with_extension("").exists());
+
+        // Y se puede volver a mover.
+        relocate_in(after, &old).unwrap();
+        assert_eq!(index.scan_in(&projects.0)[0].folder, old);
+    }
+
+    #[test]
+    fn a_failed_move_leaves_the_chat_in_place() {
+        let projects = TempProjects::new("relocate-fail");
+        let id = "00000000-0000-0000-0000-00000000000a";
+        let path = projects.write(id, &[r#"{"type":"user","cwd":"/a","message":{"content":"hola"}}"#]);
+        let before = std::fs::read(&path).unwrap();
+        let session = Index::default().scan_in(&projects.0).remove(0);
+        let folder = projects.0.join("new");
+        let taken = projects.0.join(project_name(&folder));
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join(format!("{id}.jsonl")), "otro").unwrap();
+        assert!(relocate_in(&session, &folder).is_err());
+        assert!(relocate_in(&session, Path::new(&"x".repeat(MAX_PROJECT_NAME + 1))).is_err());
+        assert!(relocate_in(&SessionInfo { id: "..".into(), ..session }, &folder).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(taken.join(format!("{id}.jsonl"))).unwrap(), b"otro");
+    }
+
+    #[test]
+    fn a_strange_name_never_deletes_folders() {
+        let projects = TempProjects::new("strange");
+        // El identificador de este archivo es `..`.
+        let path = projects.write("..", &[]);
+        let session = SessionInfo {
+            id: "..".into(),
+            title: String::new(),
+            folder: PathBuf::new(),
+            path: path.clone(),
+            modified: SystemTime::UNIX_EPOCH,
+            orphan: false,
+        };
+        std::fs::create_dir_all(projects.0.join("file-history")).unwrap();
+        delete_in(Some(&projects.0), &session).unwrap();
+        assert!(
+            !path.exists() && projects.0.join("project").is_dir() && projects.0.join("file-history").is_dir()
+        );
     }
 
     #[test]

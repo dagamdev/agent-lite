@@ -12,7 +12,6 @@ use gpui_kit::{
         diff::{Diff, DiffFile, DiffState},
         h_flex,
         input::{Editor, EditorState},
-        scroll::ScrollableElement as _,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -22,7 +21,9 @@ use gpui_kit::{
 use crate::{
     chat::Chat,
     icons::{self, IconName, icon_button},
-    palette, transcript,
+    palette,
+    scroll_area::scroll_area,
+    transcript,
 };
 
 /// Un archivo mayor no se abre: el visor es para leer código, no volcados.
@@ -170,6 +171,14 @@ impl Panel {
         self.active = 0;
     }
 
+    /// El chat ha pasado a otra carpeta. Los archivos abiertos se quedan: su ruta es completa.
+    pub fn change_folder(&mut self, folder: &Path) {
+        self.tree.clear();
+        if self.tabs.iter().any(|tab| tab.target == Target::Files) {
+            self.tree.insert(folder.to_path_buf(), read_folder(folder));
+        }
+    }
+
     fn show(&mut self, target: Target, title: SharedString, view: View, loading: Option<Task<()>>) {
         self.open = true;
         let tab = Tab { target, title, view, _loading: loading };
@@ -301,6 +310,8 @@ impl Panel {
                     .child(
                         div()
                             .id("close")
+                            .rounded_md()
+                            .hover(|style| style.bg(rgb(palette::SELECTED)))
                             .when(!active, |close| {
                                 close.opacity(0.).group_hover("tab", |style| style.opacity(1.))
                             })
@@ -378,17 +389,11 @@ impl Panel {
                 .text_size(px(13.))
                 .child(Editor::new(state).readonly(true).appearance(false).bordered(false).h(relative(1.)))
                 .into_any_element(),
-            View::Markdown(text) => div()
-                .size_full()
-                .child(
-                    v_flex()
-                        .id("document")
-                        .size_full()
-                        .p_4()
-                        .child(transcript::markdown("document-text", text.clone(), &cx.entity()))
-                        .overflow_y_scrollbar(),
-                )
-                .into_any_element(),
+            View::Markdown(text) => scroll_area(
+                "document",
+                v_flex().p_4().child(transcript::markdown("document-text", text.clone(), &cx.entity())),
+            )
+            .into_any_element(),
             View::Picture(image) => div()
                 .size_full()
                 .p_4()
@@ -399,10 +404,7 @@ impl Panel {
                 if let Some(folder) = folder {
                     self.tree_rows(folder, 0, &mut rows, cx);
                 }
-                div()
-                    .size_full()
-                    .child(v_flex().id("tree").size_full().p_2().children(rows).overflow_y_scrollbar())
-                    .into_any_element()
+                scroll_area("tree", v_flex().p_2().children(rows)).into_any_element()
             }
         }
     }

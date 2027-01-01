@@ -10,6 +10,7 @@ pub const SIDEBAR: u32 = 0x1f1f1f;
 pub const SURFACE: u32 = 0x303030;
 pub const SELECTED: u32 = 0x404040;
 pub const HOVER: u32 = 0x2a2a2a;
+const HIGHLIGHT: u32 = 0x4c4c4c;
 pub const BORDER: u32 = 0x303030;
 pub const TEXT: u32 = 0xefefef;
 pub const MUTED: u32 = 0x9e9e9e;
@@ -47,13 +48,16 @@ pub fn apply(cx: &mut App) {
         let color = |hex: u32| -> Hsla { rgb(hex).into() };
         theme.background = color(BACKGROUND);
         theme.foreground = color(TEXT);
-        theme.border = color(BORDER);
+        // `BORDER` no se vería en los menús: es igual que su fondo.
+        theme.border = color(SELECTED);
         theme.muted = color(HOVER);
         theme.muted_foreground = color(MUTED);
         theme.secondary = color(SURFACE);
         theme.secondary_foreground = color(TEXT);
         theme.secondary_hover = color(SELECTED);
-        theme.accent = color(SURFACE);
+        // Resalta los botones sin fondo, a media opacidad, y las filas de los menús. Tiene que distinguirse
+        // de `SURFACE`, que es el fondo del cuadro de mensaje y de los propios menús.
+        theme.accent = color(HIGHLIGHT);
         theme.accent_foreground = color(TEXT);
         theme.popover = color(SURFACE);
         theme.popover_foreground = color(TEXT);
@@ -64,6 +68,7 @@ pub fn apply(cx: &mut App) {
         theme.button_primary_hover = color(ACCENT_HOVER);
         theme.button_primary_active = color(ACCENT);
         theme.button_primary_foreground = color(ON_ACCENT);
+        theme.danger = color(REMOVED);
         theme.caret = color(TEXT);
         theme.ring = color(SELECTED);
         theme.link = color(ACCENT);

@@ -9,6 +9,7 @@ mod menu;
 mod palette;
 mod panel;
 mod request;
+mod scroll_area;
 mod sidebar;
 mod smooth_scroll;
 mod transcript;

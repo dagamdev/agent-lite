@@ -1,10 +1,11 @@
-//! Iconos: tamaños comunes y los que no trae el paquete básico de los componentes.
+//! Iconos: tamaños comunes y los que no trae el paquete básico de los componentes. También los botones,
+//! para que todos lleven el cursor de la mano.
 
 pub use gpui_kit::assets::IconName;
 use gpui_kit::{
     assets::{Assets, icon_assets},
     component::{
-        Icon,
+        Disableable as _, Icon,
         button::{Button, ButtonVariants as _},
     },
     *,
@@ -56,7 +57,23 @@ pub fn icon(name: IconName, side: f32) -> Icon {
     Icon::new(name).size(px(side))
 }
 
+/// Los botones de los componentes dejan la flecha; aquí todo lo que se pulsa cambia el cursor.
+pub fn button(id: impl Into<ElementId>) -> Button {
+    Button::new(id).cursor_pointer()
+}
+
+pub trait ButtonExt {
+    /// Como `disabled`, pero sin la mano cuando no se puede pulsar.
+    fn enabled(self, enabled: bool) -> Self;
+}
+
+impl ButtonExt for Button {
+    fn enabled(self, enabled: bool) -> Self {
+        self.disabled(!enabled).cursor(if enabled { CursorStyle::PointingHand } else { CursorStyle::Arrow })
+    }
+}
+
 /// Botón con solo un icono. `Button::icon` impone su propio tamaño, más pequeño, y por eso va como contenido.
 pub fn icon_button(id: impl Into<ElementId>, name: IconName, side: f32) -> Button {
-    Button::new(id).ghost().p_0().size(px(side + 8.)).child(icon(name, side))
+    button(id).ghost().p_0().size(px(side + 8.)).child(icon(name, side))
 }

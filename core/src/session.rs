@@ -13,7 +13,7 @@ use serde_json::Value;
 use smol::channel::{self, Receiver};
 
 use crate::{
-    process,
+    app_tools, process,
     protocol::{self, Event, Query},
 };
 
@@ -140,6 +140,8 @@ impl Session {
         command
             .arg("--include-partial-messages")
             .args(["--permission-prompt-tool", "stdio"])
+            // No pide permiso para mover el chat porque la ventana lo pregunta siempre, en cualquier modo.
+            .arg(format!("--allowedTools={}", app_tools::move_tool()))
             // Manual salvo que se elija otro en la ventana, aunque la configuración global diga otra cosa.
             .args(["--permission-mode", options.mode.as_deref().unwrap_or("default")])
             .current_dir(folder)
@@ -228,6 +230,7 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_tools::Action;
 
     /// Necesita Claude Code con la sesión iniciada: `cargo test -p agent-lite-core -- --ignored`.
     #[test]
@@ -248,23 +251,34 @@ mod tests {
     #[ignore = "usa la cuenta real"]
     fn a_running_session_changes_mode_and_effort() {
         let (mut session, incoming) = Session::start(&std::env::temp_dir(), &Options::default()).unwrap();
-        let changes = [Query::Info, Query::SetEffort("low".into()), Query::SetMode("plan".into())];
+        let changes = [Query::Start, Query::SetEffort("low".into()), Query::SetMode("plan".into())];
         for query in changes.iter().chain(&[Query::Applied, Query::Context]) {
             session.ask(query);
         }
-        let (mut mode, mut effort) = (None, None);
-        let context = smol::block_on(async {
-            loop {
+        let (mut mode, mut effort, mut context, mut tools_listed) = (None, None, None, false);
+        let answers = async {
+            // Las herramientas se piden en paralelo a las consultas.
+            while context.is_none() || !tools_listed {
                 match incoming.recv().await.expect("la sesión se ha cerrado") {
                     Event::Mode(name) => mode = Some(name),
                     Event::Applied(applied) => effort = applied.effort,
-                    Event::Context(context) => break context,
+                    Event::AppTool { request_id, message } => {
+                        tools_listed |= message["method"] == "tools/list";
+                        if let Action::Reply(reply) = app_tools::receive(&request_id, &message, None) {
+                            session.send(reply);
+                        }
+                    }
+                    Event::Context(usage) => context = usage,
                     Event::Exited { detail } => panic!("la sesión se ha cerrado: {detail}"),
                     _ => {}
                 }
             }
-        });
+        };
+        smol::block_on(smol::future::or(answers, async {
+            smol::Timer::after(QUERY_TIMEOUT).await;
+        }));
         assert_eq!((mode.as_deref(), effort.as_deref()), (Some("plan"), Some("low")));
+        assert!(tools_listed, "Claude Code no ha pedido las herramientas de la aplicación");
         assert!(context.is_some_and(|context| context.limit > 0));
     }
 }

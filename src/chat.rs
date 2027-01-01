@@ -9,11 +9,12 @@ use std::{
 
 use gpui_kit::{
     component::{
-        Disableable as _, Selectable as _, Sizable as _, TitleBar,
-        button::Button,
+        Selectable as _, Sizable as _, TitleBar, WindowExt as _,
+        button::{ButtonVariant, ButtonVariants as _},
         h_flex,
         input::{InputEvent, InputState, TextareaState},
         menu::DropdownMenu as _,
+        notification::Notification,
         scroll::ScrollableElement as _,
         v_flex,
     },
@@ -24,7 +25,7 @@ use gpui_kit::{
 use crate::{
     composer::{Attachment, Composer, ComposerState},
     details::{self, Details},
-    icons::{self, IconName, icon_button},
+    icons::{self, ButtonExt as _, IconName, button, icon_button},
     menu::{self, Menu},
     palette,
     panel::{self, Panel, Target},
@@ -36,9 +37,9 @@ use crate::{
 };
 use agent_lite_core::{
     activity::{self, FileChange},
-    git,
+    app_tools, git,
     history::{self, HistoryEntry, Index, SessionInfo},
-    info::{Applied, ContextUsage},
+    info::Applied,
     protocol::{self, Event, PermissionRequest, Query},
     session::{self, Options, Resume, SavedChat, Session},
     settings::{Settings, new_scratch_folder},
@@ -112,8 +113,6 @@ pub struct Chat {
     search: Entity<InputState>,
     usage: Option<Usage>,
     user_name: Option<SharedString>,
-    /// Contexto que ocupa un chat vacío.
-    base_context: Option<ContextUsage>,
     /// Cálculo del contexto de un chat guardado.
     context_task: Option<Task<()>>,
     context_asked: Instant,
@@ -122,6 +121,8 @@ pub struct Chat {
     /// Última vez que se pidió el uso.
     usage_asked: Instant,
     scroll: SmoothScroll,
+    /// Recibe el foco al pulsar fuera de un campo de texto.
+    content_focus: FocusHandle,
     index: Arc<Mutex<Index>>,
     /// Chat que se ve, si ya está guardado.
     current: Option<String>,
@@ -141,6 +142,8 @@ pub struct Chat {
     /// Puede haber varios a la vez si Claude lanza herramientas en paralelo.
     permissions: VecDeque<PermissionRequest>,
     answers: Answers,
+    /// Carpeta a la que se ha aceptado mover el chat cuando acabe la respuesta.
+    moving_to: Option<PathBuf>,
     /// Momento en que apareció el permiso que se está mostrando.
     shown_since: Instant,
     busy: bool,
@@ -188,8 +191,15 @@ impl Chat {
             });
         // El uso también crece desde otros programas.
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && this.usage_asked.elapsed() >= USAGE_AGE {
+            if !window.is_window_active() {
+                return;
+            }
+            if this.usage_asked.elapsed() >= USAGE_AGE {
                 this.refresh_usage(cx);
+            }
+            // Quizá se vuelve de poner la carpeta en su sitio.
+            if this.orphan().is_some() {
+                this.refresh_sessions(cx);
             }
         });
 
@@ -228,12 +238,12 @@ impl Chat {
             search,
             usage: None,
             user_name: None,
-            base_context: None,
             context_task: None,
             context_asked: Instant::now(),
             query_task: None,
             usage_asked: Instant::now(),
             scroll: SmoothScroll::default(),
+            content_focus: cx.focus_handle(),
             index: Arc::default(),
             current: None,
             loading: None,
@@ -246,6 +256,7 @@ impl Chat {
             composer,
             permissions: VecDeque::new(),
             answers: Answers::new(),
+            moving_to: None,
             shown_since: Instant::now(),
             busy: false,
             stopping: false,
@@ -253,7 +264,7 @@ impl Chat {
         };
         chat.refresh_sessions(cx);
         chat.refresh_facts(cx);
-        chat.query_without_session(&[Query::Info, Query::Applied, Query::Usage, Query::Context], cx);
+        chat.query_without_session(&[Query::Info, Query::Applied, Query::Usage], cx);
         chat.load_user_name(cx);
         // Al salir sí se espera, para que el chat quede bien cerrado.
         cx.on_app_quit(|chat, _| {
@@ -272,11 +283,21 @@ impl Chat {
         cx.spawn(async move |this, cx| {
             let sessions = scan.await;
             let _ = this.update(cx, |this, cx| {
+                let was_orphan = this.orphan().is_some();
                 this.sidebar.set_sessions(sessions, &this.settings);
+                if was_orphan && this.orphan().is_none() && this.current.is_some() {
+                    this.refresh_facts(cx);
+                    this.load_saved_context(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// El chat que se ve, si su carpeta ya no existe y por eso solo se puede leer.
+    fn orphan(&self) -> Option<&SessionInfo> {
+        self.sidebar.find(self.current.as_deref()?).filter(|session| session.orphan)
     }
 
     /// Rama, instrucciones y memoria de la carpeta actual.
@@ -324,13 +345,6 @@ impl Chat {
                 this.query_task = None;
                 for event in events {
                     match event {
-                        // Es el de un chat vacío: no sirve para el que esté abierto.
-                        Event::Context(context) => {
-                            this.base_context = context;
-                            if this.current.is_none() {
-                                this.composer.context = this.base_context.clone();
-                            }
-                        }
                         Event::Applied(applied) => {
                             this.composer.default_effort = applied.effort.clone();
                             this.handle(Event::Applied(applied), cx);
@@ -351,7 +365,7 @@ impl Chat {
             Some(session) => session.ask(&Query::Usage),
             // Si la primera consulta falló, aún faltan los modelos.
             None if self.composer.info.models.is_empty() => {
-                self.query_without_session(&[Query::Info, Query::Applied, Query::Usage, Query::Context], cx);
+                self.query_without_session(&[Query::Info, Query::Applied, Query::Usage], cx);
             }
             None => self.query_without_session(&[Query::Usage], cx),
         }
@@ -431,6 +445,151 @@ impl Chat {
         );
     }
 
+    /// Pregunta antes de borrar un chat, porque no se puede recuperar.
+    pub fn confirm_delete(&mut self, session: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = cx.entity().downgrade();
+        let untouched = if session.orphan { "" } else { "Los archivos de su carpeta no se tocan. " };
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (chat, session) = (chat.clone(), session.clone());
+            dialog
+                .confirm()
+                .title("¿Eliminar este chat?")
+                .description(format!(
+                    "«{}» se borrará de este equipo y tampoco se podrá abrir desde otros programas de Claude. \
+                     {untouched}No se puede deshacer.",
+                    session.title
+                ))
+                .ok_text("Eliminar")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancelar")
+                .on_ok(move |_, window, cx| {
+                    let _ = chat.update(cx, |chat, cx| chat.delete(session.clone(), window, cx));
+                    true
+                })
+        });
+    }
+
+    fn delete(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let mut closing = None;
+        if self.current.as_ref() == Some(&info.id) {
+            if !self.can_leave(cx) {
+                return;
+            }
+            closing = self.session.take();
+            self.new_chat(None, window, cx);
+        }
+        let id = info.id.clone();
+        let remove = cx.background_spawn(async move {
+            // Hasta que su proceso no termina, el chat consta como abierto.
+            drop(closing);
+            history::delete(&info).map_err(|error| format!("No pude eliminar «{}»: {error}", info.title))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = remove.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    if this.settings.pinned.contains(&id) {
+                        this.toggle_pinned(&id, cx);
+                    }
+                    this.refresh_sessions(cx);
+                }
+                Err(error) => window.push_notification(Notification::error(error), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Elige a mano la carpeta en la que debe continuar un chat.
+    pub fn pick_new_folder(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_paths(true, "Mover aquí", window, cx, move |this, mut paths, window, cx| {
+            let is_current = this.current.as_ref() == Some(&id);
+            // Con el selector abierto pudo empezar otra respuesta.
+            if !is_current || this.can_leave(cx) {
+                this.move_chat(id, paths.remove(0), window, cx);
+            }
+        });
+    }
+
+    /// Mueve el chat si se aceptó y la respuesta ya ha acabado.
+    fn finish_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if let (Some(folder), Some(id)) = (self.moving_to.take(), self.current.clone()) {
+            self.move_chat(id, folder, window, cx);
+            // Al cerrar el proceso se pierde la consulta que se le acababa de hacer.
+            self.refresh_usage(cx);
+        }
+    }
+
+    /// Hace que un chat guardado continúe en otra carpeta. Si es el que se ve, no debe haber una respuesta en curso.
+    fn move_chat(&mut self, id: String, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let mut closing = None;
+        if self.current.as_ref() == Some(&id) {
+            if self.restarting.is_some() {
+                return;
+            }
+            closing = self.session.take();
+            self.events = None;
+        }
+        let index = self.index.clone();
+        let relocate = cx.background_spawn({
+            let (id, folder) = (id.clone(), folder.clone());
+            async move {
+                // Hasta que su proceso no termina, el chat consta como abierto y se sigue escribiendo en él.
+                drop(closing);
+                let mut index = index.lock().map_err(|_| "no pude leer los chats.".to_string())?;
+                // Se busca ahora: un chat recién empezado aún no estaba en la lista.
+                let session = index.scan().into_iter().find(|session| session.id == id);
+                history::relocate(&session.ok_or("no encuentro su registro.")?, &folder)?;
+                Ok::<_, String>(index.scan())
+            }
+        });
+        let is_current = self.current.as_ref() == Some(&id);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = relocate.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if is_current {
+                    this.restarting = None;
+                }
+                match result {
+                    Ok(sessions) => {
+                        this.sidebar.set_sessions(sessions, &this.settings);
+                        // Mientras tanto se pudo abrir otro chat.
+                        if this.current.as_ref() == Some(&id) {
+                            this.enter_folder(folder, window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        let error = format!("No pude mover el chat: {error}");
+                        window.push_notification(Notification::error(error), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if is_current {
+            // Impide enviar mensajes hasta que el chat esté en su sitio.
+            self.restarting = Some(task);
+        } else {
+            task.detach();
+        }
+        cx.notify();
+    }
+
+    /// El chat que se ve ya está en otra carpeta: pone al día lo que depende de ella.
+    fn enter_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice(format!("El chat continúa en {}", folder.display()), false);
+        self.list.scroll_to_end();
+        self.panel.change_folder(&folder);
+        self.set_folder(Some(folder), cx);
+        if self.panel.shows_changes() {
+            self.reload_changes(cx);
+        }
+        self.load_saved_context(cx);
+        self.focus_input(window, cx);
+    }
+
     /// Cambiar de chat cierra el proceso actual, así que no se permite a mitad de una respuesta.
     fn can_leave(&mut self, cx: &mut Context<Self>) -> bool {
         if self.busy {
@@ -445,7 +604,8 @@ impl Chat {
         if self.can_leave(cx) {
             self.reset(cx);
             // La carpeta de un chat sin proyecto es solo suya: el siguiente estrena otra.
-            let folder = folder.or(self.folder.take().filter(|folder| !sidebar::is_scratch(folder)));
+            let reusable = |folder: &PathBuf| !sidebar::is_scratch(folder) && folder.is_dir();
+            let folder = folder.or(self.folder.take().filter(reusable));
             self.set_folder(folder, cx);
             self.trail_new();
             self.focus_input(window, cx);
@@ -500,7 +660,6 @@ impl Chat {
         self.reset(cx);
         self.set_folder(Some(info.folder), cx);
         self.current = Some(info.id);
-        self.composer.context = None;
         self.load_saved_context(cx);
         self.focus_input(window, cx);
         let load = cx.background_spawn(async move { history::load(&info.path, HISTORY_LIMIT) });
@@ -651,9 +810,10 @@ impl Chat {
         self.panel.clear();
         self.permissions.clear();
         self.answers.clear();
+        self.moving_to = None;
         self.context_task = None;
         self.composer.context_loading = false;
-        self.composer.context = self.base_context.clone();
+        self.composer.context = None;
         self.composer.extra_folders.clear();
         // El permiso para trabajar sin preguntar se da a un chat, no a todos.
         self.composer.mode = "default".into();
@@ -747,6 +907,10 @@ impl Chat {
 
     /// Adjunta imágenes y PDF; los demás archivos se mencionan con su ruta para que Claude los lea.
     fn attach(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        // Sin cuadro de mensaje, lo adjuntado aparecería después en otro chat.
+        if self.orphan().is_some() {
+            return;
+        }
         let mut mentions = String::new();
         for path in paths {
             match Composer::read_attachment(path) {
@@ -880,7 +1044,7 @@ impl Chat {
             },
         };
         // El proceso se abre con el primer mensaje para no gastar memoria antes.
-        if self.session.is_none() && !self.start_session(&folder, cx) {
+        if self.session.is_none() && !self.start_session(&folder, window, cx) {
             self.list.scroll_to_end();
             cx.notify();
             return;
@@ -903,7 +1067,7 @@ impl Chat {
     }
 
     /// Abre Claude Code. Si no puede, explica por qué en la conversación.
-    fn start_session(&mut self, folder: &Path, cx: &mut Context<Self>) -> bool {
+    fn start_session(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !folder.is_dir() {
             self.notice(format!("La carpeta de este chat ya no existe: {}", folder.display()), true);
             return false;
@@ -926,12 +1090,17 @@ impl Chat {
         match Session::start(folder, &options) {
             Ok((mut session, incoming)) => {
                 // Los comandos dependen de la carpeta.
-                session.ask(&Query::Info);
+                session.ask(&Query::Start);
                 session.ask(&Query::Applied);
+                session.ask(&Query::Context);
                 self.session = Some(session);
-                self.events = Some(cx.spawn(async move |this, cx| {
+                self.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Ok(event) = incoming.recv().await {
-                        if this.update(cx, |this, cx| this.handle(event, cx)).is_err() {
+                        let handled = this.update_in(cx, |this, window, cx| {
+                            this.handle(event, cx);
+                            this.finish_move(window, cx);
+                        });
+                        if handled.is_err() {
                             break;
                         }
                     }
@@ -968,11 +1137,19 @@ impl Chat {
 
     /// Los botones se quedan con el foco al pulsarlos; se devuelve para poder seguir escribiendo.
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // Un campo que no se dibuja no puede tener el foco: los atajos dejarían de llegar a la ventana.
+        if self.orphan().is_some() {
+            self.content_focus.focus(window, cx);
+            return;
+        }
         self.composer.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn answer(&mut self, allow: bool, cx: &mut Context<Self>) {
         if let Some(request) = self.permissions.pop_front() {
+            if allow && let Some(folder) = app_tools::requested_folder(&request) {
+                self.moving_to = Some(folder);
+            }
             self.respond(protocol::permission_response(&request, allow), cx);
         }
     }
@@ -1046,6 +1223,20 @@ impl Chat {
         self.push(Entry::User { text: shown.into(), pictures: Vec::new(), at: Some(Timestamp::now()) });
     }
 
+    fn ask_permission(&mut self, request: PermissionRequest) {
+        if self.permissions.is_empty() {
+            self.shown_since = Instant::now();
+        }
+        self.permissions.push_back(request);
+    }
+
+    /// Claude ya no espera la respuesta.
+    fn withdraw_permission(&mut self, is_withdrawn: impl Fn(&PermissionRequest) -> bool) {
+        self.permissions.retain(|request| !is_withdrawn(request));
+        self.answers.clear();
+        self.shown_since = Instant::now();
+    }
+
     fn handle(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Ready { model, session_id, mode } => {
@@ -1089,16 +1280,22 @@ impl Chat {
                     self.refresh_context(cx);
                 }
             }
-            Event::Permission(request) => {
-                if self.permissions.is_empty() {
-                    self.shown_since = Instant::now();
-                }
-                self.permissions.push_back(request);
-            }
+            Event::Permission(request) => self.ask_permission(request),
             Event::PermissionCancelled { request_id } => {
-                self.permissions.retain(|request| request.request_id != request_id);
-                self.answers.clear();
-                self.shown_since = Instant::now();
+                self.withdraw_permission(|request| request.request_id == request_id);
+            }
+            Event::AppTool { request_id, message } => {
+                match app_tools::receive(&request_id, &message, self.folder.as_deref()) {
+                    app_tools::Action::Reply(reply) => {
+                        if let Some(session) = &self.session {
+                            session.send(reply);
+                        }
+                    }
+                    app_tools::Action::Ask(request) => self.ask_permission(request),
+                    app_tools::Action::Cancel(call) => {
+                        self.withdraw_permission(|request| request.call.as_ref() == Some(&call));
+                    }
+                }
             }
             Event::UnsupportedRequest { request_id, subtype } => {
                 if let Some(session) = &self.session {
@@ -1223,7 +1420,7 @@ impl Chat {
         let arrow = |id: &'static str, icon, tooltip: &'static str, direction| {
             icon_button(id, icon, icons::LARGE)
                 .tooltip(tooltip)
-                .disabled(self.trail.peek(direction, |place| place.is_available(&self.sidebar)).is_none())
+                .enabled(self.trail.peek(direction, |place| place.is_available(&self.sidebar)).is_some())
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(direction, window, cx)))
         };
         // Sin `occlude`, Windows trataría los botones como zona para arrastrar la ventana.
@@ -1233,7 +1430,7 @@ impl Chat {
             .child(
                 icon_button("sidebar", IconName::PanelLeft, icons::LARGE)
                     .tooltip(if sidebar_visible { "Ocultar los chats" } else { "Mostrar los chats" })
-                    .disabled(narrow)
+                    .enabled(!narrow)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_open = !this.sidebar_open;
                         cx.notify();
@@ -1351,7 +1548,7 @@ impl Chat {
             )
             .when(!at_end, |area| {
                 area.child(h_flex().absolute().bottom_2().left_0().w_full().justify_center().child(
-                    Button::new("to-end").small().icon(IconName::ArrowDown).tooltip("Ir al final").on_click(
+                    button("to-end").small().icon(IconName::ArrowDown).tooltip("Ir al final").on_click(
                         cx.listener(|this, _, _, cx| {
                             this.list.set_follow_mode(FollowMode::Tail);
                             this.list.scroll_to_end();
@@ -1361,6 +1558,39 @@ impl Chat {
                 ))
             })
             .vertical_scrollbar(&self.list)
+    }
+
+    /// Lo que va en lugar del cuadro de mensaje cuando el chat no se puede continuar.
+    fn render_orphan(session: SessionInfo, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .px_4()
+            .py_3()
+            .gap_4()
+            .rounded_xl()
+            .bg(rgb(palette::SURFACE))
+            .border_1()
+            .border_color(rgb(palette::SELECTED))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child("Solo lectura: no se encuentra la carpeta de este chat")
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette::MUTED))
+                            .child(session.folder.display().to_string()),
+                    ),
+            )
+            .child(button("move-orphan").outline().label("Elegir otra carpeta…").on_click(cx.listener({
+                let id = session.id.clone();
+                move |chat, _, window, cx| chat.pick_new_folder(id.clone(), window, cx)
+            })))
+            .child(button("delete-orphan").danger().label("Eliminar").on_click(cx.listener(
+                move |chat, _, window, cx| {
+                    chat.confirm_delete(session.clone(), window, cx);
+                },
+            )))
     }
 
     /// Chat nuevo: el cuadro de mensaje va en el centro.
@@ -1456,18 +1686,23 @@ impl Render for Chat {
         let in_title = self.panel.open.then(|| (!panel_only).then_some(panel_width));
         let title_bar = self.render_title_bar(sidebar_visible, narrow, in_title, cx);
 
-        let home = self.entries.is_empty() && self.loading.is_none();
+        let orphan = self.orphan().cloned();
+        let home = self.entries.is_empty() && self.loading.is_none() && orphan.is_none();
         let state = ComposerState {
             busy: self.busy,
             stopping: self.stopping,
             can_compact: !self.busy && self.current.is_some(),
+            started: self.current.is_some(),
             centered: home,
             folder: self.folder.clone(),
             recent_folders: self.sidebar.recent_folders(RECENT_FOLDERS),
             branch: self.facts.branch.clone(),
             viewport: window.viewport_size(),
         };
-        let composer = self.composer.render(state, cx);
+        let composer = match orphan {
+            Some(session) => Self::render_orphan(session, cx),
+            None => self.composer.render(state, cx),
+        };
         let chat = v_flex().flex_1().min_w_0().h_full();
         let chat = if home {
             chat.child(self.render_home(composer))
@@ -1483,6 +1718,8 @@ impl Render for Chat {
         };
 
         let content = h_flex()
+            // Los campos no sueltan el foco por sí solos. Sin nada enfocado, los atajos no llegarían a la ventana.
+            .track_focus(&self.content_focus)
             .w_full()
             .flex_1()
             .min_h_0()

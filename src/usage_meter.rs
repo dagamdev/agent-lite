@@ -3,17 +3,12 @@
 use agent_lite_core::usage::{Limit, Usage};
 use gpui_kit::{
     component::{
-        Sizable as _,
-        button::{Button, ButtonVariants as _},
-        h_flex,
-        popover::Popover,
-        progress::ProgressCircle,
-        v_flex,
+        Sizable as _, button::ButtonVariants as _, h_flex, popover::Popover, progress::ProgressCircle, v_flex,
     },
     *,
 };
 
-use crate::{chat::Chat, palette};
+use crate::{chat::Chat, icons::button, palette};
 
 /// Porcentajes a partir de los que cambia el color, los mismos que usa Claude.
 const WARNING: f32 = 75.;
@@ -27,8 +22,8 @@ pub struct Account {
     pub loading: bool,
 }
 
-/// Relleno y fondo de la barra.
-fn colors(percent: f32) -> (u32, u32) {
+/// Relleno y fondo de una barra de uso, también la del contexto.
+pub fn colors(percent: f32) -> (u32, u32) {
     match percent {
         percent if percent >= CRITICAL => (palette::METER_CRITICAL, palette::METER_CRITICAL_TRACK),
         percent if percent >= WARNING => (palette::METER_WARNING, palette::METER_WARNING_TRACK),
@@ -71,7 +66,7 @@ pub fn render(account: Account, cx: &mut Context<Chat>) -> impl IntoElement + us
     let plan = account.plan.clone();
     let chat = cx.entity().downgrade();
     let ring =
-        Button::new("usage-button").ghost().small().tooltip(hint).child(
+        button("usage-button").ghost().small().tooltip(hint).child(
             ProgressCircle::new("usage-ring").value(highest).color(rgb(colors(highest).0)).size(px(16.)),
         );
     h_flex()
@@ -116,7 +111,7 @@ pub fn render(account: Account, cx: &mut Context<Chat>) -> impl IntoElement + us
                         .justify_between()
                         .child(div().text_color(rgb(palette::MUTED)).child(title))
                         .child(
-                            Button::new("refresh-usage")
+                            button("refresh-usage")
                                 .ghost()
                                 .xsmall()
                                 .label(if account.loading { "Consultando…" } else { "Actualizar" })

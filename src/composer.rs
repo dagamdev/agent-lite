@@ -9,8 +9,8 @@ use agent_lite_core::{
 };
 use gpui_kit::{
     component::{
-        Disableable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        Sizable as _,
+        button::ButtonVariants as _,
         h_flex,
         input::{Escape, MoveDown, MoveUp, Textarea, TextareaState},
         popover::Popover,
@@ -22,9 +22,9 @@ use gpui_kit::{
 
 use crate::{
     chat::Chat,
-    icons::{self, IconName, icon, icon_button},
+    icons::{self, ButtonExt as _, IconName, button, icon, icon_button},
     menu::{Item, Kind, Menu, Row},
-    palette, sidebar,
+    palette, sidebar, usage_meter,
 };
 
 /// Modos de permisos que se ofrecen. Falta a propósito el que se los salta todos.
@@ -543,7 +543,7 @@ impl Composer {
     }
 
     fn render_mode_menu(&self, state: &ComposerState, cx: &mut Context<Chat>) -> Div {
-        let trigger = Button::new("mode")
+        let trigger = button("mode")
             .ghost()
             .small()
             .label(mode_label(&self.mode).to_string())
@@ -555,7 +555,7 @@ impl Composer {
     fn render_model_menu(&self, state: &ComposerState, cx: &mut Context<Chat>) -> Div {
         let has_effort = self.current_model().is_some_and(|model| !model.efforts.is_empty());
         let effort = self.effort().filter(|_| has_effort).map(effort_label);
-        let trigger = Button::new("model")
+        let trigger = button("model")
             .ghost()
             .small()
             .child(
@@ -568,7 +568,7 @@ impl Composer {
                     .when(state.centered, |label| label.child(icon(IconName::ChevronDown, icons::SMALL))),
             )
             .tooltip("Modelo y esfuerzo")
-            .disabled(self.info.models.is_empty());
+            .enabled(!self.info.models.is_empty());
         let rows = || self.model_rows(state.centered);
         self.menu.host(Kind::Model, trigger, 286., state.centered, true, rows, state.viewport, cx)
     }
@@ -578,7 +578,7 @@ impl Composer {
             Some(folder) => (IconName::Folder, sidebar::folder_name(folder)),
             None => (IconName::SquarePen, "Empezar desde cero".into()),
         };
-        let trigger = Button::new("folder").ghost().small().child(
+        let trigger = button("folder").ghost().small().child(
             h_flex()
                 .gap(px(6.))
                 .child(icon(name, icons::SMALL))
@@ -597,7 +597,7 @@ impl Composer {
             div()
                 .h_full()
                 .rounded_full()
-                .bg(rgb(palette::METER))
+                .bg(rgb(usage_meter::colors(percent).0))
                 .w(relative(percent / 100.))
                 // Que un chat corto no parezca vacío.
                 .when(percent > 0., |bar| bar.min_w(px(6.))),
@@ -609,7 +609,7 @@ impl Composer {
         };
         Popover::new("context")
             .anchor(Anchor::BottomRight)
-            .trigger(Button::new("context-button").ghost().small().tooltip(hint).child(pill))
+            .trigger(button("context-button").ghost().small().tooltip(hint).child(pill))
             .on_open_change(move |open, _, cx| {
                 if *open {
                     let _ = chat.update(cx, |chat, cx| chat.refresh_context(cx));
@@ -637,7 +637,7 @@ impl Composer {
         let action = if state.busy {
             icon_button("stop", IconName::Square, icons::MEDIUM)
                 .tooltip(if state.stopping { "Deteniendo…" } else { "Detener" })
-                .disabled(state.stopping)
+                .enabled(!state.stopping)
                 .on_click(cx.listener(|chat, _, window, cx| chat.stop_clicked(window, cx)))
         } else {
             icon_button("send", IconName::ArrowUp, icons::LARGE)
@@ -646,7 +646,7 @@ impl Composer {
                 .on_click(cx.listener(|chat, _, window, cx| chat.submit(window, cx)))
         };
         let empty = self.attachments.is_empty() && self.input.read(cx).value().trim().is_empty();
-        let action = action.when(!state.busy, |button| button.disabled(empty));
+        let action = action.when(!state.busy, |button| button.enabled(!empty));
         let paste = chat.clone();
         v_flex()
             .w_full()
@@ -661,6 +661,16 @@ impl Composer {
                     .bg(rgb(palette::SURFACE))
                     .border_1()
                     .border_color(rgb(palette::SELECTED))
+                    // Todo el recuadro cuenta como campo de texto, no solo la línea en la que se escribe.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|chat, _, window, cx| {
+                            if !window.default_prevented() {
+                                chat.focus_input(window, cx);
+                                window.prevent_default();
+                            }
+                        }),
+                    )
                     // La lista de comandos se maneja sin salir del cuadro.
                     .capture_action(cx.listener(|chat, _: &MoveUp, _, cx| chat.move_command(-1, cx)))
                     .capture_action(cx.listener(|chat, _: &MoveDown, _, cx| chat.move_command(1, cx)))
@@ -716,7 +726,10 @@ impl Composer {
                             .flex_shrink_0()
                             .gap_1()
                             .child(self.render_model_menu(&state, cx))
-                            .child(self.render_context(&chat)),
+                            // Un chat sin empezar aún no ha usado nada.
+                            .when(state.started || self.context.is_some(), |row| {
+                                row.child(self.render_context(&chat))
+                            }),
                     ),
             )
     }
@@ -742,6 +755,8 @@ pub struct ComposerState {
     pub busy: bool,
     pub stopping: bool,
     pub can_compact: bool,
+    /// El chat ya existe para Claude Code.
+    pub started: bool,
     /// En un chat nuevo el cuadro va en el centro y los menús se abren hacia abajo.
     pub centered: bool,
     pub folder: Option<PathBuf>,
