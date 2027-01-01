@@ -3,7 +3,7 @@ name = "claulite"
 version = "0.1.0"
 description = "Ventana ligera para Claude Code"
 license = "MIT"
-repository = "https://github.com/dagamdev/agent-lite"
+repository = "https://github.com/dagamdev/claulite"
 edition = "2024"
 # GPUI 0.3 usa `mem::DropGuard`, estable desde esta versión.
 rust-version = "1.100"

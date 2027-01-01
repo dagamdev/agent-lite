@@ -41,8 +41,8 @@ No hay versiones compiladas: hay que compilarlo. Requisitos en Windows:
 - [Claude Code](https://code.claude.com/docs) con la sesión iniciada (`claude auth login`).
 
 ```powershell
-git clone https://github.com/dagamdev/agent-lite.git
-cd agent-lite
+git clone https://github.com/dagamdev/claulite.git
+cd claulite
 cargo build --release
 ```
 
