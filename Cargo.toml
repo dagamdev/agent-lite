@@ -1,0 +1,27 @@
+[package]
+name = "agent-lite"
+version = "0.1.0"
+description = "Ventana ligera para Claude Code"
+license = "MIT"
+repository = "https://github.com/dagamdev/agent-lite"
+edition = "2024"
+# GPUI 0.3 usa `mem::DropGuard`, estable desde esta versión.
+rust-version = "1.100"
+publish = false
+
+[workspace]
+members = ["core"]
+
+[dependencies]
+agent-lite-core = { path = "core" }
+# GPUI cambia entre versiones: se fija la versión exacta.
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 2
+debug = false
+strip = true
+panic = "abort"

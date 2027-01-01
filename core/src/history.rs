@@ -1,0 +1,397 @@
+//! Chats anteriores, leídos de los registros que Claude Code guarda en `~/.claude/projects`.
+//!
+//! El formato es interno de Claude Code y puede cambiar: lo que no se reconoce se omite.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use serde_json::Value;
+
+use crate::protocol::tool_summary;
+
+/// Algunos registros pasan de 50 MB. Los datos de la lista se repiten a lo largo del archivo, así
+/// que basta con leer el principio y el final.
+const HEAD_BYTES: u64 = 256 * 1024;
+const TAIL_BYTES: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
+const TITLE_CHARS: usize = 80;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+    pub folder: PathBuf,
+    pub path: PathBuf,
+    pub modified: SystemTime,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistoryEntry {
+    User(String),
+    Assistant(String),
+    Tool { id: String, summary: String, failed: bool },
+}
+
+fn claude_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
+}
+
+/// Recuerda lo ya leído para no volver a abrir los registros que no han cambiado.
+#[derive(Default)]
+pub struct Index {
+    seen: HashMap<PathBuf, (SystemTime, u64, Option<SessionInfo>)>,
+}
+
+impl Index {
+    /// Todos los chats, del más reciente al más antiguo.
+    pub fn scan(&mut self) -> Vec<SessionInfo> {
+        claude_dir().map(|dir| self.scan_in(&dir.join("projects"))).unwrap_or_default()
+    }
+
+    pub fn scan_in(&mut self, projects: &Path) -> Vec<SessionInfo> {
+        let mut seen = HashMap::new();
+        for project in std::fs::read_dir(projects).into_iter().flatten().flatten() {
+            for file in std::fs::read_dir(project.path()).into_iter().flatten().flatten() {
+                let path = file.path();
+                if path.extension().is_none_or(|extension| extension != "jsonl") {
+                    continue;
+                }
+                let Ok(metadata) = file.metadata() else { continue };
+                let Ok(modified) = metadata.modified() else { continue };
+                let size = metadata.len();
+                let info = match self.seen.remove(&path) {
+                    Some((date, length, info)) if date == modified && length == size => info,
+                    _ => read_info(&path, modified, size),
+                };
+                seen.insert(path, (modified, size, info));
+            }
+        }
+        self.seen = seen;
+        let mut sessions: Vec<_> = self.seen.values().filter_map(|(_, _, info)| info.clone()).collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.modified));
+        sessions
+    }
+}
+
+fn read_range(path: &Path, start: u64, length: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(length).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Valor del último registro de un tipo. La primera línea puede estar cortada y no se interpreta.
+fn last_value(text: &str, kind: &str, key: &str) -> Option<String> {
+    text.lines().rev().filter(|line| line.contains(kind)).find_map(|line| {
+        let message: Value = serde_json::from_str(line).ok()?;
+        (message["type"] == kind).then(|| message[key].as_str().map(str::to_string))?
+    })
+}
+
+fn read_info(path: &Path, modified: SystemTime, size: u64) -> Option<SessionInfo> {
+    let id = path.file_stem()?.to_str()?.to_string();
+    let head = read_range(path, 0, HEAD_BYTES)?;
+    let (mut title, mut relocated) = (None, None);
+    for length in TAIL_BYTES {
+        let tail = read_range(path, size.saturating_sub(length), length)?;
+        title = last_value(&tail, "custom-title", "customTitle");
+        relocated = last_value(&tail, "relocated", "relocatedCwd");
+        if title.is_some() || length >= size {
+            break;
+        }
+    }
+
+    let (mut first_folder, mut first_prompt) = (None, None);
+    for line in head.lines() {
+        let Ok(message) = serde_json::from_str::<Value>(line) else { continue };
+        if first_folder.is_none() {
+            first_folder = message["cwd"].as_str().map(PathBuf::from);
+        }
+        if first_prompt.is_none() {
+            first_prompt = user_text(&message);
+        }
+        if first_folder.is_some() && first_prompt.is_some() {
+            break;
+        }
+    }
+    // Sin título ni mensajes no hay nada que reanudar.
+    let title = title.filter(|title| !title.trim().is_empty()).or(first_prompt)?;
+    let line = title.lines().find(|line| !line.trim().is_empty())?.trim();
+    Some(SessionInfo {
+        id,
+        title: line.chars().take(TITLE_CHARS).collect(),
+        // Un chat puede moverse de carpeta; `cwd` cambia además con cada `cd` y no sirve por sí solo.
+        folder: relocated.map(PathBuf::from).or(first_folder)?,
+        path: path.to_path_buf(),
+        modified,
+    })
+}
+
+/// Texto que escribió la persona, o nada si el registro lo generó la propia herramienta.
+fn user_text(message: &Value) -> Option<String> {
+    if message["type"] != "user"
+        || message["isMeta"] == true
+        || message["isSidechain"] == true
+        || message["isCompactSummary"] == true
+        || message["promptSource"] == "system"
+    {
+        return None;
+    }
+    let content = &message["message"]["content"];
+    let mut text = match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => {
+            blocks.iter().filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n")
+        }
+        _ => return None,
+    };
+    remove_sections(&mut text, "<system-reminder>", "</system-reminder>");
+    let has_image =
+        content.as_array().is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"));
+    let text = text.trim();
+    let internal = ["<local-command", "<command-name>", "<task-notification", "<artifact-"];
+    if internal.iter().any(|tag| text.starts_with(tag)) {
+        return None;
+    }
+    match (text.is_empty(), has_image) {
+        (false, true) => Some(format!("[imagen]\n{text}")),
+        (false, false) => Some(text.to_string()),
+        (true, true) => Some("[imagen]".to_string()),
+        (true, false) => None,
+    }
+}
+
+fn remove_sections(text: &mut String, open: &str, close: &str) {
+    while let Some(start) = text.find(open) {
+        let Some(length) = text[start..].find(close) else { break };
+        text.replace_range(start..start + length + close.len(), "");
+    }
+}
+
+/// Últimas `limit` entradas de un chat. Indica también si se han dejado fuera otras anteriores.
+pub fn load(path: &Path, limit: usize) -> std::io::Result<(Vec<HistoryEntry>, bool)> {
+    let mut reader = BufReader::with_capacity(1 << 16, File::open(path)?);
+    let mut entries: VecDeque<HistoryEntry> = VecDeque::new();
+    let mut truncated = false;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&line) else { continue };
+        // Descarta sin interpretar la mayor parte del archivo: son registros internos.
+        if !text.contains(r#""type":"user""#) && !text.contains(r#""type":"assistant""#) {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(text) else { continue };
+        if message["isSidechain"] == true {
+            continue;
+        }
+        let blocks = message["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if message["type"] == "user" {
+            for block in blocks.iter().filter(|block| block["is_error"] == true) {
+                for entry in &mut entries {
+                    if let HistoryEntry::Tool { id, failed, .. } = entry
+                        && block["tool_use_id"] == id.as_str()
+                    {
+                        *failed = true;
+                    }
+                }
+            }
+            if !blocks.iter().any(|block| block["type"] == "tool_result")
+                && let Some(text) = user_text(&message)
+            {
+                entries.push_back(HistoryEntry::User(text));
+            }
+        } else if message["type"] == "assistant" {
+            for block in blocks {
+                if block["type"] == "text" {
+                    let text = block["text"].as_str().unwrap_or_default().trim();
+                    if !text.is_empty() {
+                        entries.push_back(HistoryEntry::Assistant(text.to_string()));
+                    }
+                } else if block["type"] == "tool_use" {
+                    entries.push_back(HistoryEntry::Tool {
+                        id: block["id"].as_str().unwrap_or_default().to_string(),
+                        summary: tool_summary(block["name"].as_str().unwrap_or_default(), &block["input"]),
+                        failed: false,
+                    });
+                }
+            }
+        }
+        while entries.len() > limit {
+            entries.pop_front();
+            truncated = true;
+        }
+    }
+    Ok((entries.into(), truncated))
+}
+
+/// Chats que otro proceso de Claude Code tiene abiertos ahora.
+///
+/// Si uno terminó mal queda apuntado, así que se comprueba que su proceso siga vivo.
+pub fn open_elsewhere() -> HashSet<String> {
+    let Some(dir) = claude_dir() else { return HashSet::new() };
+    std::fs::read_dir(dir.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|file| file.path().extension().is_some_and(|extension| extension == "json"))
+        .filter_map(|file| std::fs::read_to_string(file.path()).ok())
+        .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|session| session["pid"].as_u64().is_some_and(|pid| is_running(pid as u32)))
+        .filter_map(|session| session["sessionId"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[cfg(windows)]
+fn is_running(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: el identificador se comprueba antes de usarlo y se cierra una sola vez.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut code = 0;
+        let read = GetExitCodeProcess(process, &mut code) != 0;
+        CloseHandle(process);
+        read && code == STILL_ACTIVE
+    }
+}
+
+/// Ante la duda se considera abierto: lo peor que pasa es seguir en una copia.
+#[cfg(not(windows))]
+fn is_running(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Carpeta temporal que se borra al terminar la prueba.
+    struct TempProjects(PathBuf);
+
+    impl TempProjects {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("agent-lite-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("project")).unwrap();
+            Self(root)
+        }
+
+        fn write(&self, id: &str, lines: &[&str]) -> PathBuf {
+            let path = self.0.join("project").join(format!("{id}.jsonl"));
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempProjects {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn uses_the_last_title_and_the_relocated_folder() {
+        let projects = TempProjects::new("title");
+        projects.write(
+            "s1",
+            &[
+                r#"{"type":"user","cwd":"/old","message":{"content":"hola"}}"#,
+                r#"{"type":"custom-title","customTitle":"Primero"}"#,
+                r#"{"type":"relocated","relocatedCwd":"/new"}"#,
+                r#"{"type":"custom-title","customTitle":"Definitivo"}"#,
+                r#"{"type":"user","cwd":"/new/sub","message":{"content":"adiós"}}"#,
+            ],
+        );
+        let sessions = Index::default().scan_in(&projects.0);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!((sessions[0].id.as_str(), sessions[0].title.as_str()), ("s1", "Definitivo"));
+        assert_eq!(sessions[0].folder, PathBuf::from("/new"));
+    }
+
+    #[test]
+    fn falls_back_to_the_first_prompt_and_skips_empty_chats() {
+        let projects = TempProjects::new("prompt");
+        projects.write(
+            "s1",
+            &[
+                r#"{"type":"user","cwd":"/a","isMeta":true,"message":{"content":"interno"}}"#,
+                r#"{"type":"user","cwd":"/a","message":{"content":"<system-reminder>x</system-reminder>\n¿Qué tal?\nmás"}}"#,
+            ],
+        );
+        projects.write("s2", &[r#"{"type":"mode","mode":"default"}"#]);
+        let sessions = Index::default().scan_in(&projects.0);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "¿Qué tal?");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn tells_running_processes_from_finished_ones() {
+        assert!(is_running(std::process::id()));
+        let mut child = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!is_running(pid));
+    }
+
+    #[test]
+    fn notices_changed_files() {
+        let projects = TempProjects::new("cache");
+        let first = r#"{"type":"user","cwd":"/a","message":{"content":"uno"}}"#;
+        projects.write("s1", &[first]);
+        let mut index = Index::default();
+        assert_eq!(index.scan_in(&projects.0)[0].title, "uno");
+        projects.write("s1", &[first, r#"{"type":"custom-title","customTitle":"Nuevo título"}"#]);
+        assert_eq!(index.scan_in(&projects.0)[0].title, "Nuevo título");
+    }
+
+    #[test]
+    fn loads_the_conversation_without_internal_records() {
+        let projects = TempProjects::new("load");
+        let path = projects.write(
+            "s1",
+            &[
+                r#"{"type":"user","message":{"content":"crea a.txt"}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Voy."}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"a.txt"}}]}}"#,
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"no"}]}}"#,
+                r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagente"}]}}"#,
+                r#"{"type":"user","promptSource":"system","message":{"content":"<task-notification>x"}}"#,
+                r#"{"type":"user","message":{"content":"línea cortada"#,
+            ],
+        );
+        let (entries, truncated) = load(&path, 10).unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            entries,
+            [
+                HistoryEntry::User("crea a.txt".into()),
+                HistoryEntry::Assistant("Voy.".into()),
+                HistoryEntry::Tool { id: "t1".into(), summary: "Write  a.txt".into(), failed: true },
+            ]
+        );
+        let (entries, truncated) = load(&path, 1).unwrap();
+        assert!(truncated);
+        assert_eq!(entries.len(), 1);
+    }
+}

@@ -1,0 +1,3 @@
+[build]
+# Pocas tareas a la vez: compilar GPUI consume mucha RAM.
+jobs = 2
