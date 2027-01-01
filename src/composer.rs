@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use agent_lite_core::{
+use claulite_core::{
     activity::Picture,
     info::{Applied, Command, ContextPart, ContextUsage, Info, Model, PartKind},
     search,
@@ -45,9 +45,33 @@ pub enum Attachment {
     Pdf { name: SharedString, bytes: Vec<u8> },
 }
 
+/// Mensaje a medio escribir.
+#[derive(Default)]
+pub struct Draft {
+    pub text: SharedString,
+    pub attachments: Vec<Attachment>,
+}
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.attachments.is_empty()
+    }
+}
+
 pub struct Composer {
     pub input: Entity<TextareaState>,
     pub attachments: Vec<Attachment>,
+    pub menu: Menu,
+    /// Comando resaltado en la lista.
+    selected: usize,
+    /// La lista se cerró con Esc; vuelve al cambiar el texto.
+    dismissed: bool,
+    commands_scroll: ScrollHandle,
+}
+
+/// Opciones de un chat. Cada uno tiene las suyas, porque puede haber varios en marcha.
+#[derive(Clone)]
+pub struct Setup {
     pub extra_folders: Vec<PathBuf>,
     pub info: Arc<Info>,
     /// Modelo y esfuerzo que dice usar Claude Code.
@@ -61,12 +85,19 @@ pub struct Composer {
     pub context: Option<ContextUsage>,
     /// Se está calculando el de un chat guardado.
     pub context_loading: bool,
-    pub menu: Menu,
-    /// Comando resaltado en la lista.
-    selected: usize,
-    /// La lista se cerró con Esc; vuelve al cambiar el texto.
-    dismissed: bool,
-    commands_scroll: ScrollHandle,
+}
+
+/// Cambia todo el texto y deja el cursor al final: un campo de varias líneas lo pondría al principio.
+pub fn replace_text(
+    input: &mut TextareaState,
+    text: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let text = text.into();
+    let end = text.len();
+    input.set_value(text, window, cx);
+    input.set_selected_range(end..end, cx);
 }
 
 pub fn effort_label(effort: &str) -> &str {
@@ -185,65 +216,21 @@ fn mode_rows(current: &str) -> Vec<Row> {
         .collect()
 }
 
-impl Composer {
-    pub fn new(input: Entity<TextareaState>, menu: Menu) -> Self {
+impl Setup {
+    /// Para un chat nuevo. El permiso para trabajar sin preguntar se da a un chat, no a todos: el modo es siempre el
+    /// manual.
+    pub fn new(model: Option<String>, effort: Option<String>) -> Self {
         Self {
-            input,
-            attachments: Vec::new(),
             extra_folders: Vec::new(),
             info: Arc::default(),
             applied: Applied::default(),
             default_effort: None,
-            model: None,
-            effort: None,
+            model,
+            effort,
             mode: MODES[0].0.into(),
             context: None,
             context_loading: false,
-            menu,
-            selected: 0,
-            dismissed: false,
-            commands_scroll: ScrollHandle::new(),
         }
-    }
-
-    /// Imágenes y PDF del mensaje, listos para enviar.
-    pub fn pictures(&self) -> Vec<Picture> {
-        self.attachments
-            .iter()
-            .map(|attachment| match attachment {
-                Attachment::Picture { image, .. } => {
-                    Picture { mime: image.format().mime_type().into(), bytes: image.bytes().to_vec() }
-                }
-                Attachment::Pdf { bytes, .. } => {
-                    Picture { mime: "application/pdf".into(), bytes: bytes.clone() }
-                }
-            })
-            .collect()
-    }
-
-    /// Lee una imagen o un PDF. Devuelve `None` si es otro tipo de archivo, que se menciona por su ruta.
-    pub fn read_attachment(path: &std::path::Path) -> Option<Result<Attachment, String>> {
-        let extension = path.extension()?.to_str()?.to_lowercase();
-        let format = match extension.as_str() {
-            "png" => Some(ImageFormat::Png),
-            "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
-            "webp" => Some(ImageFormat::Webp),
-            "gif" => Some(ImageFormat::Gif),
-            "pdf" => None,
-            _ => return None,
-        };
-        let name = SharedString::from(path.file_name()?.to_string_lossy().into_owned());
-        let too_big = path.metadata().is_ok_and(|data| data.len() > MAX_ATTACHMENT);
-        if too_big {
-            return Some(Err(format!("{name} pesa más de 5 MB y no se puede adjuntar.")));
-        }
-        Some(match (std::fs::read(path), format) {
-            (Ok(bytes), Some(format)) => {
-                Ok(Attachment::Picture { name, image: Arc::new(Image::from_bytes(format, bytes)) })
-            }
-            (Ok(bytes), None) => Ok(Attachment::Pdf { name, bytes }),
-            (Err(error), _) => Err(format!("No pude leer {name}: {error}")),
-        })
     }
 
     fn model_name(&self) -> SharedString {
@@ -257,174 +244,6 @@ impl Composer {
 
     fn effort(&self) -> Option<&str> {
         self.effort.as_deref().or(self.applied.effort.as_deref())
-    }
-
-    /// Comandos que encajan con lo escrito; vacío si no se está escribiendo uno.
-    pub fn commands(&self, cx: &App) -> Vec<Command> {
-        let text = self.input.read(cx).value();
-        let Some(query) = text.strip_prefix('/').filter(|query| !query.contains(char::is_whitespace)) else {
-            return Vec::new();
-        };
-        if self.dismissed {
-            return Vec::new();
-        }
-        let query = search::fold(query);
-        let mut found: Vec<_> = self
-            .info
-            .commands
-            .iter()
-            .filter(|command| search::fold(&command.name).contains(&query))
-            .collect();
-        // Primero los que empiezan por lo escrito.
-        found.sort_by_key(|command| !search::fold(&command.name).starts_with(&query));
-        found.into_iter().cloned().collect()
-    }
-
-    pub fn text_changed(&mut self) {
-        self.selected = 0;
-        self.dismissed = false;
-        self.commands_scroll.scroll_to_item(0);
-    }
-
-    fn move_selection(&mut self, step: isize, count: usize) {
-        self.selected = (self.selected as isize + step).rem_euclid(count as isize) as usize;
-        self.commands_scroll.scroll_to_item(self.selected);
-    }
-
-    pub fn selected_command(&self, cx: &App) -> Option<Command> {
-        self.commands(cx).into_iter().nth(self.selected)
-    }
-
-    pub fn accept_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Chat>) {
-        let text = format!("/{name} ");
-        self.input.update(cx, |input, cx| {
-            input.set_value(text, window, cx);
-            input.focus(window, cx);
-        });
-    }
-
-    fn render_commands(&self, cx: &mut Context<Chat>) -> Option<AnyElement> {
-        let commands = self.commands(cx);
-        if commands.is_empty() {
-            return None;
-        }
-        let list = v_flex()
-            .id("commands")
-            .occlude()
-            .absolute()
-            .bottom_full()
-            .left_0()
-            .mb_2()
-            .w_full()
-            .max_h(px(300.))
-            .p_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.commands_scroll)
-            .rounded_xl()
-            .border_1()
-            .border_color(rgb(palette::SELECTED))
-            .bg(rgb(palette::SURFACE))
-            .shadow_lg()
-            .text_size(px(14.))
-            .children(commands.into_iter().enumerate().map(|(index, command)| {
-                let name = command.name.clone();
-                h_flex()
-                    .id(("command", index))
-                    .role(Role::Button)
-                    .flex_shrink_0()
-                    .h(px(30.))
-                    .px_2()
-                    .gap_3()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(index == self.selected, |row| row.bg(rgb(palette::SELECTED)))
-                    .hover(|style| style.bg(rgb(palette::SELECTED)))
-                    .child(div().flex_shrink_0().child(format!("/{}", command.name)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .text_color(rgb(palette::MUTED))
-                            .child(command.description.lines().next().unwrap_or_default().to_string()),
-                    )
-                    .on_click(cx.listener(move |chat, _, window, cx| {
-                        chat.composer.accept_command(&name, window, cx);
-                    }))
-            }));
-        Some(deferred(list).with_priority(1).into_any_element())
-    }
-
-    fn render_attachments(&self, cx: &mut Context<Chat>) -> Option<Div> {
-        if self.attachments.is_empty() && self.extra_folders.is_empty() {
-            return None;
-        }
-        let chip = || {
-            h_flex()
-                .h(px(40.))
-                .px_2()
-                .gap_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(rgb(palette::SELECTED))
-                .text_size(px(13.))
-        };
-        let remove = |id: SharedString| icon_button(id, IconName::Close, icons::SMALL).tooltip("Quitar");
-        let files = self.attachments.iter().enumerate().map(|(index, attachment)| {
-            let (name, preview) = match attachment {
-                Attachment::Picture { name, image } => {
-                    (name, img(image.clone()).h(px(28.)).max_w(px(60.)).rounded_md().into_any_element())
-                }
-                Attachment::Pdf { name, .. } => {
-                    (name, icon(IconName::FileText, icons::LARGE).into_any_element())
-                }
-            };
-            chip()
-                .child(preview)
-                .child(div().max_w(px(160.)).truncate().child(name.clone()))
-                .child(remove(format!("remove-file-{index}").into()).on_click(cx.listener(
-                    move |chat, _, _, cx| {
-                        chat.composer.attachments.remove(index);
-                        cx.notify();
-                    },
-                )))
-                .into_any_element()
-        });
-        let files: Vec<_> = files.collect();
-        let folders = self.extra_folders.iter().enumerate().map(|(index, folder)| {
-            chip()
-                .child(icon(IconName::Folder, icons::MEDIUM))
-                .child(sidebar::folder_name(folder))
-                .child(
-                    remove(format!("remove-folder-{index}").into())
-                        .on_click(cx.listener(move |chat, _, _, cx| chat.remove_folder(index, cx))),
-                )
-                .into_any_element()
-        });
-        Some(h_flex().flex_wrap().gap_2().px_1().pt_1().children(files).children(folders.collect::<Vec<_>>()))
-    }
-
-    fn add_rows(&self, can_compact: bool) -> Vec<Row> {
-        vec![
-            Item::run("Añadir archivos o fotos", |chat, window, cx| chat.pick_files(window, cx))
-                .icon(IconName::Paperclip)
-                .hint(if cfg!(target_os = "macos") { "⌘U" } else { "Ctrl+U" })
-                .into(),
-            Item::run("Añadir carpeta", |chat, window, cx| chat.pick_extra_folder(window, cx))
-                .icon(IconName::Folder)
-                .into(),
-            Item::run("Comandos de barra", |chat, window, cx| chat.start_command(window, cx))
-                .icon(IconName::SquareSlash)
-                .into(),
-            Item::run("Compactar conversación", |chat, window, cx| chat.compact(window, cx))
-                .icon(IconName::FoldVertical)
-                .disabled(!can_compact)
-                .into(),
-            Item::open("Modo de permisos", 300., mode_rows(&self.mode))
-                .icon(IconName::ShieldCheck)
-                .hint(mode_label(&self.mode).to_string())
-                .into(),
-        ]
     }
 
     /// Modelo elegido o, si no hay, el que usa Claude Code. `default` es otro nombre de uno de la lista.
@@ -496,6 +315,266 @@ impl Composer {
             .collect()
     }
 
+    fn render_context(&self, chat: &WeakEntity<Chat>) -> impl IntoElement + use<> {
+        let (context, loading) = (self.context.clone(), self.context_loading);
+        let percent = context.as_ref().map_or(0., ContextUsage::percent);
+        let chat = chat.clone();
+        let pill = div().w(px(24.)).h(px(10.)).p(px(2.)).rounded_full().bg(rgb(palette::SELECTED)).child(
+            div()
+                .h_full()
+                .rounded_full()
+                .bg(rgb(usage_meter::colors(percent).0))
+                .w(relative(percent / 100.))
+                // Que un chat corto no parezca vacío.
+                .when(percent > 0., |bar| bar.min_w(px(6.))),
+        );
+        let hint = match (&context, loading) {
+            (_, true) => "Calculando el contexto…".to_string(),
+            (Some(_), _) => format!("Contexto: {percent:.0} % usado"),
+            (None, _) => "Contexto".to_string(),
+        };
+        Popover::new("context")
+            .anchor(Anchor::BottomRight)
+            .trigger(button("context-button").ghost().small().tooltip(hint).child(pill))
+            .on_open_change(move |open, _, cx| {
+                if *open {
+                    let _ = chat.update(cx, |chat, cx| chat.refresh_context(cx));
+                }
+            })
+            .content(move |_, _, _| {
+                v_flex()
+                    .w(px(330.))
+                    .gap_3()
+                    .text_size(px(13.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Contexto"))
+                    .map(|panel| match &context {
+                        Some(context) => panel.child(render_context_parts(context)),
+                        None => panel.child(div().text_color(rgb(palette::MUTED)).child(if loading {
+                            "Calculando…"
+                        } else {
+                            "No se pudo calcular. Vuelve a abrirlo para intentarlo otra vez."
+                        })),
+                    })
+            })
+    }
+}
+
+impl Composer {
+    pub fn new(input: Entity<TextareaState>, menu: Menu) -> Self {
+        Self {
+            input,
+            attachments: Vec::new(),
+            menu,
+            selected: 0,
+            dismissed: false,
+            commands_scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// Imágenes y PDF del mensaje, listos para enviar.
+    pub fn pictures(&self) -> Vec<Picture> {
+        self.attachments
+            .iter()
+            .map(|attachment| match attachment {
+                Attachment::Picture { image, .. } => {
+                    Picture { mime: image.format().mime_type().into(), bytes: image.bytes().to_vec() }
+                }
+                Attachment::Pdf { bytes, .. } => {
+                    Picture { mime: "application/pdf".into(), bytes: bytes.clone() }
+                }
+            })
+            .collect()
+    }
+
+    /// Lee una imagen o un PDF. Devuelve `None` si es otro tipo de archivo, que se menciona por su ruta.
+    pub fn read_attachment(path: &std::path::Path) -> Option<Result<Attachment, String>> {
+        let extension = path.extension()?.to_str()?.to_lowercase();
+        let format = match extension.as_str() {
+            "png" => Some(ImageFormat::Png),
+            "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+            "webp" => Some(ImageFormat::Webp),
+            "gif" => Some(ImageFormat::Gif),
+            "pdf" => None,
+            _ => return None,
+        };
+        let name = SharedString::from(path.file_name()?.to_string_lossy().into_owned());
+        let too_big = path.metadata().is_ok_and(|data| data.len() > MAX_ATTACHMENT);
+        if too_big {
+            return Some(Err(format!("{name} pesa más de 5 MB y no se puede adjuntar.")));
+        }
+        Some(match (std::fs::read(path), format) {
+            (Ok(bytes), Some(format)) => {
+                Ok(Attachment::Picture { name, image: Arc::new(Image::from_bytes(format, bytes)) })
+            }
+            (Ok(bytes), None) => Ok(Attachment::Pdf { name, bytes }),
+            (Err(error), _) => Err(format!("No pude leer {name}: {error}")),
+        })
+    }
+
+    /// Comandos que encajan con lo escrito; vacío si no se está escribiendo uno.
+    pub fn commands(&self, info: &Info, cx: &App) -> Vec<Command> {
+        let text = self.input.read(cx).value();
+        let Some(query) = text.strip_prefix('/').filter(|query| !query.contains(char::is_whitespace)) else {
+            return Vec::new();
+        };
+        if self.dismissed {
+            return Vec::new();
+        }
+        let query = search::fold(query);
+        let mut found: Vec<_> =
+            info.commands.iter().filter(|command| search::fold(&command.name).contains(&query)).collect();
+        // Primero los que empiezan por lo escrito.
+        found.sort_by_key(|command| !search::fold(&command.name).starts_with(&query));
+        found.into_iter().cloned().collect()
+    }
+
+    pub fn text_changed(&mut self) {
+        self.selected = 0;
+        self.dismissed = false;
+        self.commands_scroll.scroll_to_item(0);
+    }
+
+    fn move_selection(&mut self, step: isize, count: usize) {
+        self.selected = (self.selected as isize + step).rem_euclid(count as isize) as usize;
+        self.commands_scroll.scroll_to_item(self.selected);
+    }
+
+    pub fn selected_command(&self, info: &Info, cx: &App) -> Option<Command> {
+        self.commands(info, cx).into_iter().nth(self.selected)
+    }
+
+    pub fn accept_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Chat>) {
+        let text = format!("/{name} ");
+        self.input.update(cx, |input, cx| {
+            replace_text(input, text, window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    fn render_commands(&self, info: &Info, cx: &mut Context<Chat>) -> Option<AnyElement> {
+        let commands = self.commands(info, cx);
+        if commands.is_empty() {
+            return None;
+        }
+        let list = v_flex()
+            .id("commands")
+            .occlude()
+            .absolute()
+            .bottom_full()
+            .left_0()
+            .mb_2()
+            .w_full()
+            .max_h(px(300.))
+            .p_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.commands_scroll)
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(palette::SELECTED))
+            .bg(rgb(palette::SURFACE))
+            .shadow_lg()
+            .text_size(px(14.))
+            .children(commands.into_iter().enumerate().map(|(index, command)| {
+                let name = command.name.clone();
+                h_flex()
+                    .id(("command", index))
+                    .role(Role::Button)
+                    .flex_shrink_0()
+                    .h(px(30.))
+                    .px_2()
+                    .gap_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(index == self.selected, |row| row.bg(rgb(palette::SELECTED)))
+                    .hover(|style| style.bg(rgb(palette::SELECTED)))
+                    .child(div().flex_shrink_0().child(format!("/{}", command.name)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(rgb(palette::MUTED))
+                            .child(command.description.lines().next().unwrap_or_default().to_string()),
+                    )
+                    .on_click(cx.listener(move |chat, _, window, cx| {
+                        chat.composer.accept_command(&name, window, cx);
+                    }))
+            }));
+        Some(deferred(list).with_priority(1).into_any_element())
+    }
+
+    fn render_attachments(&self, extra_folders: &[PathBuf], cx: &mut Context<Chat>) -> Option<Div> {
+        if self.attachments.is_empty() && extra_folders.is_empty() {
+            return None;
+        }
+        let chip = || {
+            h_flex()
+                .h(px(40.))
+                .px_2()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(palette::SELECTED))
+                .text_size(px(13.))
+        };
+        let remove = |id: SharedString| icon_button(id, IconName::Close, icons::SMALL).tooltip("Quitar");
+        let files = self.attachments.iter().enumerate().map(|(index, attachment)| {
+            let (name, preview) = match attachment {
+                Attachment::Picture { name, image } => {
+                    (name, img(image.clone()).h(px(28.)).max_w(px(60.)).rounded_md().into_any_element())
+                }
+                Attachment::Pdf { name, .. } => {
+                    (name, icon(IconName::FileText, icons::LARGE).into_any_element())
+                }
+            };
+            chip()
+                .child(preview)
+                .child(div().max_w(px(160.)).truncate().child(name.clone()))
+                .child(remove(format!("remove-file-{index}").into()).on_click(cx.listener(
+                    move |chat, _, _, cx| {
+                        chat.composer.attachments.remove(index);
+                        cx.notify();
+                    },
+                )))
+                .into_any_element()
+        });
+        let files: Vec<_> = files.collect();
+        let folders = extra_folders.iter().enumerate().map(|(index, folder)| {
+            chip()
+                .child(icon(IconName::Folder, icons::MEDIUM))
+                .child(sidebar::folder_name(folder))
+                .child(
+                    remove(format!("remove-folder-{index}").into())
+                        .on_click(cx.listener(move |chat, _, _, cx| chat.remove_folder(index, cx))),
+                )
+                .into_any_element()
+        });
+        Some(h_flex().flex_wrap().gap_2().px_1().pt_1().children(files).children(folders.collect::<Vec<_>>()))
+    }
+
+    fn add_rows(mode: &str, can_compact: bool) -> Vec<Row> {
+        vec![
+            Item::run("Añadir archivos o fotos", |chat, window, cx| chat.pick_files(window, cx))
+                .icon(IconName::Paperclip)
+                .hint(if cfg!(target_os = "macos") { "⌘U" } else { "Ctrl+U" })
+                .into(),
+            Item::run("Añadir carpeta", |chat, window, cx| chat.pick_extra_folder(window, cx))
+                .icon(IconName::Folder)
+                .into(),
+            Item::run("Comandos de barra", |chat, window, cx| chat.start_command(window, cx))
+                .icon(IconName::SquareSlash)
+                .into(),
+            Item::run("Compactar conversación", |chat, window, cx| chat.compact(window, cx))
+                .icon(IconName::FoldVertical)
+                .disabled(!can_compact)
+                .into(),
+            Item::open("Modo de permisos", 300., mode_rows(mode))
+                .icon(IconName::ShieldCheck)
+                .hint(mode_label(mode).to_string())
+                .into(),
+        ]
+    }
+
     /// Sin carpeta elegida, el chat empieza desde cero en una propia.
     pub fn folder_rows(&self, current: Option<&PathBuf>, recent: &[PathBuf], cx: &App) -> Vec<Row> {
         let item = |folder: &PathBuf| {
@@ -538,7 +617,7 @@ impl Composer {
 
     fn render_add_menu(&self, state: &ComposerState, cx: &mut Context<Chat>) -> Div {
         let trigger = icon_button("add", IconName::Plus, icons::LARGE).tooltip("Añadir");
-        let rows = || self.add_rows(state.can_compact);
+        let rows = || Self::add_rows(&state.setup.mode, state.can_compact);
         self.menu.host(Kind::Add, trigger, 286., false, false, rows, state.viewport, cx)
     }
 
@@ -546,30 +625,31 @@ impl Composer {
         let trigger = button("mode")
             .ghost()
             .small()
-            .label(mode_label(&self.mode).to_string())
+            .label(mode_label(&state.setup.mode).to_string())
             .tooltip("Modo de permisos");
-        let rows = || mode_rows(&self.mode);
+        let rows = || mode_rows(&state.setup.mode);
         self.menu.host(Kind::Mode, trigger, 300., state.centered, false, rows, state.viewport, cx)
     }
 
     fn render_model_menu(&self, state: &ComposerState, cx: &mut Context<Chat>) -> Div {
-        let has_effort = self.current_model().is_some_and(|model| !model.efforts.is_empty());
-        let effort = self.effort().filter(|_| has_effort).map(effort_label);
+        let setup = &state.setup;
+        let has_effort = setup.current_model().is_some_and(|model| !model.efforts.is_empty());
+        let effort = setup.effort().filter(|_| has_effort).map(effort_label);
         let trigger = button("model")
             .ghost()
             .small()
             .child(
                 h_flex()
                     .gap(px(6.))
-                    .child(self.model_name())
+                    .child(setup.model_name())
                     .children(
                         effort.map(|effort| div().text_color(rgb(palette::MUTED)).child(effort.to_string())),
                     )
                     .when(state.centered, |label| label.child(icon(IconName::ChevronDown, icons::SMALL))),
             )
             .tooltip("Modelo y esfuerzo")
-            .enabled(!self.info.models.is_empty());
-        let rows = || self.model_rows(state.centered);
+            .enabled(!setup.info.models.is_empty());
+        let rows = || setup.model_rows(state.centered);
         self.menu.host(Kind::Model, trigger, 286., state.centered, true, rows, state.viewport, cx)
     }
 
@@ -587,49 +667,6 @@ impl Composer {
         );
         let list = self.folder_rows(state.folder.as_ref(), &state.recent_folders, cx);
         self.menu.host(Kind::Folder, trigger, 300., state.centered, false, || list, state.viewport, cx)
-    }
-
-    fn render_context(&self, chat: &WeakEntity<Chat>) -> impl IntoElement + use<> {
-        let (context, loading) = (self.context.clone(), self.context_loading);
-        let percent = context.as_ref().map_or(0., ContextUsage::percent);
-        let chat = chat.clone();
-        let pill = div().w(px(24.)).h(px(10.)).p(px(2.)).rounded_full().bg(rgb(palette::SELECTED)).child(
-            div()
-                .h_full()
-                .rounded_full()
-                .bg(rgb(usage_meter::colors(percent).0))
-                .w(relative(percent / 100.))
-                // Que un chat corto no parezca vacío.
-                .when(percent > 0., |bar| bar.min_w(px(6.))),
-        );
-        let hint = match (&context, loading) {
-            (_, true) => "Calculando el contexto…".to_string(),
-            (Some(_), _) => format!("Contexto: {percent:.0} % usado"),
-            (None, _) => "Contexto".to_string(),
-        };
-        Popover::new("context")
-            .anchor(Anchor::BottomRight)
-            .trigger(button("context-button").ghost().small().tooltip(hint).child(pill))
-            .on_open_change(move |open, _, cx| {
-                if *open {
-                    let _ = chat.update(cx, |chat, cx| chat.refresh_context(cx));
-                }
-            })
-            .content(move |_, _, _| {
-                v_flex()
-                    .w(px(330.))
-                    .gap_3()
-                    .text_size(px(13.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Contexto"))
-                    .map(|panel| match &context {
-                        Some(context) => panel.child(render_context_parts(context)),
-                        None => panel.child(div().text_color(rgb(palette::MUTED)).child(if loading {
-                            "Calculando…"
-                        } else {
-                            "No se pudo calcular. Vuelve a abrirlo para intentarlo otra vez."
-                        })),
-                    })
-            })
     }
 
     pub fn render(&self, state: ComposerState, cx: &mut Context<Chat>) -> Div {
@@ -675,8 +712,8 @@ impl Composer {
                     .capture_action(cx.listener(|chat, _: &MoveUp, _, cx| chat.move_command(-1, cx)))
                     .capture_action(cx.listener(|chat, _: &MoveDown, _, cx| chat.move_command(1, cx)))
                     .capture_action(cx.listener(|chat, _: &Escape, _, cx| chat.dismiss_commands(cx)))
-                    .children(self.render_commands(cx))
-                    .children(self.render_attachments(cx))
+                    .children(self.render_commands(&state.setup.info, cx))
+                    .children(self.render_attachments(&state.setup.extra_folders, cx))
                     .map(|area| {
                         let add = self.render_add_menu(&state, cx);
                         let input = Textarea::new(&self.input).appearance(false).bordered(false).on_paste(
@@ -727,31 +764,32 @@ impl Composer {
                             .gap_1()
                             .child(self.render_model_menu(&state, cx))
                             // Un chat sin empezar aún no ha usado nada.
-                            .when(state.started || self.context.is_some(), |row| {
-                                row.child(self.render_context(&chat))
+                            .when(state.started || state.setup.context.is_some(), |row| {
+                                row.child(state.setup.render_context(&chat))
                             }),
                     ),
             )
     }
 
     /// Devuelve si la lista estaba abierta.
-    pub fn step_command(&mut self, step: isize, cx: &App) -> bool {
-        let count = self.commands(cx).len();
+    pub fn step_command(&mut self, step: isize, info: &Info, cx: &App) -> bool {
+        let count = self.commands(info, cx).len();
         if count > 0 {
             self.move_selection(step, count);
         }
         count > 0
     }
 
-    pub fn dismiss(&mut self, cx: &App) -> bool {
-        let open = !self.commands(cx).is_empty();
+    pub fn dismiss(&mut self, info: &Info, cx: &App) -> bool {
+        let open = !self.commands(info, cx).is_empty();
         self.dismissed |= open;
         open
     }
 }
 
 /// Lo que el cuadro necesita saber del chat para dibujarse.
-pub struct ComposerState {
+pub struct ComposerState<'a> {
+    pub setup: &'a Setup,
     pub busy: bool,
     pub stopping: bool,
     pub can_compact: bool,

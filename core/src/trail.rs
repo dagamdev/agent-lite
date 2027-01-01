@@ -34,6 +34,16 @@ impl<T: PartialEq> Trail<T> {
         self.places[self.position] = place;
     }
 
+    /// Cambia un sitio en todo el recorrido, aunque no sea el actual.
+    pub fn rename(&mut self, old: &T, new: T)
+    where
+        T: Clone,
+    {
+        for place in self.places.iter_mut().filter(|place| *place == old) {
+            *place = new.clone();
+        }
+    }
+
     /// Sitio más cercano en esa dirección, sin contar los que ya no están disponibles.
     pub fn peek(&self, direction: Direction, available: impl Fn(&T) -> bool) -> Option<&T> {
         self.find(direction, available).map(|position| &self.places[position])
@@ -89,5 +99,14 @@ mod tests {
         assert_eq!(trail.go(Forward, exists), Some(&"b"));
         trail.replace("a");
         assert_eq!(trail.peek(Back, exists), None);
+    }
+
+    #[test]
+    fn renames_a_place_that_is_no_longer_the_current_one() {
+        let mut trail = Trail::new("started");
+        trail.visit("b");
+        trail.rename(&"started", "a");
+        assert_eq!(trail.current(), &"b");
+        assert_eq!(trail.go(Back, |_| true), Some(&"a"));
     }
 }

@@ -60,6 +60,15 @@ pub struct PermissionRequest {
     pub call: Option<Value>,
 }
 
+/// Lo que está generando Claude. Se sabe antes de que esté completo.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stage {
+    Thinking,
+    Writing,
+    /// Los datos para una herramienta. Los de un archivo largo pueden tardar.
+    Preparing(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Ready {
@@ -69,6 +78,7 @@ pub enum Event {
     },
     /// Cambió el modo de permisos, también si lo cambia Claude al aprobar un plan.
     Mode(String),
+    Stage(Stage),
     TextDelta(String),
     ToolUse {
         id: String,
@@ -128,10 +138,19 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         }
         "stream_event" if !from_subagent => {
             let event = &message["event"];
-            if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta" {
-                vec![Event::TextDelta(text_of(&event["delta"]["text"]))]
-            } else {
-                Vec::new()
+            let block = &event["content_block"];
+            match (event["type"].as_str(), block["type"].as_str()) {
+                (Some("content_block_delta"), _) if event["delta"]["type"] == "text_delta" => {
+                    vec![Event::TextDelta(text_of(&event["delta"]["text"]))]
+                }
+                (Some("content_block_start"), Some("thinking" | "redacted_thinking")) => {
+                    vec![Event::Stage(Stage::Thinking)]
+                }
+                (Some("content_block_start"), Some("text")) => vec![Event::Stage(Stage::Writing)],
+                (Some("content_block_start"), Some("tool_use")) => {
+                    vec![Event::Stage(Stage::Preparing(text_of(&block["name"])))]
+                }
+                _ => Vec::new(),
             }
         }
         "assistant" if !from_subagent => blocks(&message, "tool_use")
@@ -299,7 +318,7 @@ pub fn unsupported_response(request_id: &str, subtype: &str) -> Value {
         "response": {
             "subtype": "error",
             "request_id": request_id,
-            "error": format!("agent-lite no admite «{subtype}»")
+            "error": format!("claulite no admite «{subtype}»")
         }
     })
 }
@@ -343,6 +362,19 @@ mod tests {
     fn reads_streamed_text() {
         let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Ho"}},"parent_tool_use_id":null}"#;
         assert_eq!(parse_line(line), [Event::TextDelta("Ho".into())]);
+    }
+
+    #[test]
+    fn tells_what_is_being_generated() {
+        let start = |block: Value| {
+            let event = json!({ "type": "content_block_start", "index": 0, "content_block": block });
+            parse_line(&json!({ "type": "stream_event", "event": event }).to_string())
+        };
+        assert_eq!(start(json!({ "type": "thinking", "thinking": "" })), [Event::Stage(Stage::Thinking)]);
+        assert_eq!(start(json!({ "type": "text", "text": "" })), [Event::Stage(Stage::Writing)]);
+        let tool = Event::Stage(Stage::Preparing("Write".into()));
+        assert_eq!(start(json!({ "type": "tool_use", "name": "Write", "input": {} })), [tool]);
+        assert!(start(json!({ "type": "otro" })).is_empty());
     }
 
     #[test]

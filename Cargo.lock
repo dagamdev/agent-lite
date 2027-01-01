@@ -196,26 +196,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-lite"
-version = "0.1.0"
-dependencies = [
- "agent-lite-core",
- "embed-resource",
- "gpui-kit",
- "serde_json",
-]
-
-[[package]]
-name = "agent-lite-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "jiff 1.1.1",
- "serde_json",
- "smol",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -947,6 +927,26 @@ dependencies = [
  "crypto-common",
  "inout",
  "zeroize",
+]
+
+[[package]]
+name = "claulite"
+version = "0.1.0"
+dependencies = [
+ "claulite-core",
+ "embed-resource",
+ "gpui-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "claulite-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "jiff 1.1.1",
+ "serde_json",
+ "smol",
 ]
 
 [[package]]

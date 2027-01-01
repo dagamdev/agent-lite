@@ -1,5 +1,5 @@
 [package]
-name = "agent-lite"
+name = "claulite"
 version = "0.1.0"
 description = "Ventana ligera para Claude Code"
 license = "MIT"
@@ -13,7 +13,7 @@ publish = false
 members = ["core"]
 
 [dependencies]
-agent-lite-core = { path = "core" }
+claulite-core = { path = "core" }
 # GPUI cambia entre versiones: se fija la versión exacta.
 gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
 serde_json = "1"

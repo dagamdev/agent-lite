@@ -141,7 +141,7 @@ impl Session {
             .arg("--include-partial-messages")
             .args(["--permission-prompt-tool", "stdio"])
             // No pide permiso para mover el chat porque la ventana lo pregunta siempre, en cualquier modo.
-            .arg(format!("--allowedTools={}", app_tools::move_tool()))
+            .arg(format!("--allowedTools={}", app_tools::allowed()))
             // Manual salvo que se elija otro en la ventana, aunque la configuración global diga otra cosa.
             .args(["--permission-mode", options.mode.as_deref().unwrap_or("default")])
             .current_dir(folder)
@@ -227,12 +227,21 @@ impl Drop for Session {
     }
 }
 
+/// Cierra varias a la vez, para no esperar a una detrás de otra. Bloquea hasta que terminan todas.
+pub fn close_all(sessions: Vec<Session>) {
+    thread::scope(|scope| {
+        for session in sessions {
+            scope.spawn(move || drop(session));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app_tools::Action;
 
-    /// Necesita Claude Code con la sesión iniciada: `cargo test -p agent-lite-core -- --ignored`.
+    /// Necesita Claude Code con la sesión iniciada: `cargo test -p claulite-core -- --ignored`.
     #[test]
     #[ignore = "usa la cuenta real"]
     fn fetches_everything_without_a_chat() {
@@ -264,7 +273,7 @@ mod tests {
                     Event::Applied(applied) => effort = applied.effort,
                     Event::AppTool { request_id, message } => {
                         tools_listed |= message["method"] == "tools/list";
-                        if let Action::Reply(reply) = app_tools::receive(&request_id, &message, None) {
+                        if let Action::Reply(reply) = app_tools::receive(&request_id, &message, None, false) {
                             session.send(reply);
                         }
                     }

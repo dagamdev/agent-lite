@@ -31,7 +31,11 @@ pub struct Settings {
     pub effort: Option<String>,
 }
 
-fn file() -> Option<PathBuf> {
+const APP_FOLDER: &str = "claulite";
+/// Nombre anterior de la aplicación: de ahí se leen las preferencias hasta que se guarden con el nuevo.
+const OLD_APP_FOLDER: &str = "agent-lite";
+
+fn file(app_folder: &str) -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -39,7 +43,7 @@ fn file() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
     };
-    Some(base?.join("agent-lite").join("settings.json"))
+    Some(base?.join(app_folder).join("settings.json"))
 }
 
 /// Crea una carpeta vacía para un chat que no es de ningún proyecto.
@@ -56,7 +60,7 @@ pub fn new_scratch_folder() -> std::io::Result<PathBuf> {
     };
     let base = base.ok_or_else(|| std::io::Error::other("no encuentro la carpeta de datos"))?;
     create_scratch_in(
-        &base.join("agent-lite").join(SCRATCH),
+        &base.join(APP_FOLDER).join(SCRATCH),
         jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string(),
     )
 }
@@ -81,13 +85,21 @@ fn create_scratch_in(parent: &Path, day: String) -> std::io::Result<PathBuf> {
 impl Settings {
     /// Lo que falte o no se entienda toma su valor por defecto.
     pub fn load() -> Self {
-        file().map(|path| Self::load_from(&path)).unwrap_or_default()
+        match (file(APP_FOLDER), file(OLD_APP_FOLDER)) {
+            (Some(path), Some(old)) => Self::load_first(&path, &old),
+            _ => Self::default(),
+        }
     }
 
     pub fn save(&self) {
-        if let Some(path) = file() {
+        if let Some(path) = file(APP_FOLDER) {
             let _ = self.save_to(&path);
         }
+    }
+
+    /// El archivo anterior solo cuenta mientras no exista el nuevo, y no se modifica.
+    fn load_first(path: &Path, old: &Path) -> Self {
+        Self::load_from(if path.exists() { path } else { old })
     }
 
     fn load_from(path: &Path) -> Self {
@@ -145,7 +157,7 @@ mod tests {
 
     #[test]
     fn survives_a_round_trip_and_broken_files() {
-        let folder = std::env::temp_dir().join(format!("agent-lite-settings-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("claulite-settings-{}", std::process::id()));
         let path = folder.join("settings.json");
         assert_eq!(Settings::load_from(&path), Settings::default());
         let settings = Settings {
@@ -165,8 +177,23 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_settings_saved_under_the_old_name() {
+        let folder = std::env::temp_dir().join(format!("claulite-rename-{}", std::process::id()));
+        let (path, old) =
+            (folder.join("new").join("settings.json"), folder.join("old").join("settings.json"));
+        assert_eq!(Settings::load_first(&path, &old), Settings::default());
+        let before = Settings { recent_days: 7, ..Settings::default() };
+        before.save_to(&old).unwrap();
+        assert_eq!(Settings::load_first(&path, &old), before);
+        let after = Settings { recent_days: 30, ..Settings::default() };
+        after.save_to(&path).unwrap();
+        assert_eq!(Settings::load_first(&path, &old), after);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn every_chat_without_a_project_gets_its_own_folder() {
-        let parent = std::env::temp_dir().join(format!("agent-lite-scratch-{}", std::process::id()));
+        let parent = std::env::temp_dir().join(format!("claulite-scratch-{}", std::process::id()));
         let first = create_scratch_in(&parent, "2026-12-31".into()).unwrap();
         let second = create_scratch_in(&parent, "2026-12-31".into()).unwrap();
         assert!(first.is_dir() && second.is_dir());

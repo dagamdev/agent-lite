@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use agent_lite_core::activity::{FileChange, file_name};
+use claulite_core::activity::{FileChange, file_name};
 use gpui_kit::{
     component::{h_flex, v_flex},
     prelude::FluentBuilder as _,

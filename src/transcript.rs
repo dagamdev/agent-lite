@@ -4,14 +4,16 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
-use agent_lite_core::{
+use claulite_core::{
     activity::{self, FileChange, LineKind, Patch, Picture, ToolCall, ToolState},
+    plan::{Plan, StepState},
     time::{self, Timestamp},
 };
 use gpui_kit::{
-    component::{Icon, Sizable as _, clipboard::Clipboard, h_flex, spinner::Spinner, text::TextView, v_flex},
+    component::{Icon, Sizable as _, clipboard::Clipboard, h_flex, text::TextView, v_flex},
     prelude::FluentBuilder as _,
     *,
 };
@@ -19,6 +21,7 @@ use gpui_kit::{
 use crate::{
     chat::Chat,
     icons::{self, IconName, icon},
+    live::{self, Placement},
     palette,
 };
 
@@ -40,6 +43,11 @@ pub enum Entry {
         at: Option<Timestamp>,
     },
     Activity(Activity),
+    /// Pasos de un encargo terminado.
+    Plan {
+        plan: Plan,
+        open: bool,
+    },
     Changes {
         files: Vec<FileChange>,
         open: bool,
@@ -48,6 +56,13 @@ pub enum Entry {
         text: SharedString,
         is_error: bool,
     },
+}
+
+/// Lo que Claude hace en este momento.
+pub struct Live {
+    pub text: String,
+    pub elapsed: Duration,
+    pub placement: Placement,
 }
 
 /// Herramientas usadas seguidas, sin texto entre medias.
@@ -178,7 +193,8 @@ pub fn render(index: usize, entry: &Entry, folder: Option<&PathBuf>, chat: &Enti
             .child(copy_button(("copy", index), text.clone()))
             .children(time_label(*at))
             .into_any_element(),
-        Entry::Activity(activity) => render_activity(index, activity, chat).into_any_element(),
+        Entry::Activity(activity) => render_activity(index, activity, None, chat).into_any_element(),
+        Entry::Plan { plan, open } => render_finished_plan(index, plan, *open, chat).into_any_element(),
         Entry::Changes { files, open } => {
             render_changes(index, files, *open, folder, chat).into_any_element()
         }
@@ -188,6 +204,110 @@ pub fn render(index: usize, entry: &Entry, folder: Option<&PathBuf>, chat: &Enti
             .child(text.clone())
             .into_any_element(),
     }
+}
+
+/// Lo que va siempre al final mientras Claude trabaja: los pasos del encargo y lo que hace ahora, con las
+/// herramientas de la tanda en curso.
+pub fn render_tail(
+    plan: Option<&Plan>,
+    live: &Live,
+    activity: Option<(usize, &Activity)>,
+    chat: &Entity<Chat>,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap_4()
+        .children(plan.map(|plan| render_steps(plan, true)))
+        .child(match activity {
+            Some((index, activity)) => render_activity(index, activity, Some(live), chat).into_any_element(),
+            None => h_flex()
+                .w_full()
+                .gap_2()
+                .text_color(rgb(palette::MUTED))
+                .children(render_live(live))
+                .into_any_element(),
+        })
+        .into_any_element()
+}
+
+fn render_live(live: &Live) -> [AnyElement; 3] {
+    // El texto queda a la altura del de los pasos.
+    [
+        div().pl(px(6.)).pr_2().child(live.placement.dots()).into_any_element(),
+        live.placement.text(live.text.clone().into()).into_any_element(),
+        div().flex_shrink_0().child(time::elapsed(live.elapsed)).into_any_element(),
+    ]
+}
+
+/// Marca de un paso terminado.
+fn done_mark() -> impl IntoElement {
+    h_flex()
+        .size(px(icons::SMALL))
+        .justify_center()
+        .rounded_full()
+        .bg(rgb(palette::MUTED))
+        .text_color(rgb(palette::BACKGROUND))
+        .child(icon(IconName::Check, 10.))
+}
+
+/// El paso en curso solo gira mientras Claude trabaja.
+fn render_steps(plan: &Plan, working: bool) -> Div {
+    v_flex()
+        .w_full()
+        .px_3()
+        .py_3()
+        .gap_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(palette::BORDER))
+        .when(!plan.intro.is_empty(), |card| {
+            card.child(
+                div().pb_1().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(plan.intro.clone())),
+            )
+        })
+        .children(plan.steps.iter().map(|step| {
+            let active = working && step.state == StepState::Active;
+            let mark = match step.state {
+                _ if active => live::ring(icons::SMALL).into_any_element(),
+                StepState::Done => done_mark().into_any_element(),
+                _ => icon(IconName::CircleDashed, icons::SMALL).into_any_element(),
+            };
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_2()
+                .text_color(rgb(if active { palette::TEXT } else { palette::MUTED }))
+                // A la altura de la primera línea, aunque el texto ocupe varias.
+                .child(h_flex().h(px(21.)).flex_shrink_0().child(mark))
+                .child(div().min_w_0().flex_1().child(SharedString::from(step.text.clone())))
+        }))
+}
+
+fn render_finished_plan(
+    index: usize,
+    plan: &Plan,
+    open: bool,
+    chat: &Entity<Chat>,
+) -> impl IntoElement + use<> {
+    let chat = chat.clone();
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            h_flex()
+                .id(("plan", index))
+                .role(Role::Button)
+                .aria_expanded(open)
+                .w_full()
+                .gap_2()
+                .text_color(rgb(palette::MUTED))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(palette::TEXT)))
+                .child(plan.summary())
+                .child(chevron(open))
+                .on_click(move |_, _, cx| chat.update(cx, |chat, cx| chat.toggle_plan(index, cx))),
+        )
+        .when(open, |column| column.child(render_steps(plan, false)))
 }
 
 fn copy_button(id: (&'static str, usize), text: SharedString) -> impl IntoElement {
@@ -221,8 +341,13 @@ fn thumbnail(
         })
 }
 
-fn render_activity(index: usize, activity: &Activity, chat: &Entity<Chat>) -> impl IntoElement + use<> {
-    let running = activity.calls.iter().any(|call| call.state == ToolState::Running);
+/// Con `live` es la tanda en curso: dice lo que hace ahora en vez de resumir lo hecho.
+fn render_activity(
+    index: usize,
+    activity: &Activity,
+    live: Option<&Live>,
+    chat: &Entity<Chat>,
+) -> impl IntoElement + use<> {
     let files = activity::changes(activity.calls.iter());
     let (plus, minus) = files.iter().fold((0, 0), |sum, file| (sum.0 + file.added, sum.1 + file.removed));
     let toggle = chat.clone();
@@ -250,8 +375,10 @@ fn render_activity(index: usize, activity: &Activity, chat: &Entity<Chat>) -> im
                 .text_color(rgb(palette::MUTED))
                 .cursor_pointer()
                 .hover(|style| style.text_color(rgb(palette::TEXT)))
-                .when(running, |row| row.child(Spinner::new().xsmall()))
-                .child(div().min_w_0().truncate().child(activity::summary(&activity.calls)))
+                .map(|row| match live {
+                    Some(live) => row.children(render_live(live)),
+                    None => row.child(div().min_w_0().truncate().child(activity::summary(&activity.calls))),
+                })
                 .children(added(plus))
                 .children(removed(minus))
                 .child(chevron(activity.open))
@@ -272,14 +399,21 @@ fn render_activity(index: usize, activity: &Activity, chat: &Entity<Chat>) -> im
                     .overflow_hidden()
                     .children(activity.calls.iter().enumerate().map(|(number, call)| {
                         let open = activity.open_calls.contains(&number);
-                        render_call(index, number, call, open, chat)
+                        render_call(index, number, call, open, live.is_some(), chat)
                             .when(number != last, |row| row.border_b_1().border_color(rgb(palette::BORDER)))
                     })),
             )
         })
 }
 
-fn render_call(index: usize, number: usize, call: &ToolCall, open: bool, chat: &Entity<Chat>) -> Div {
+fn render_call(
+    index: usize,
+    number: usize,
+    call: &ToolCall,
+    open: bool,
+    live: bool,
+    chat: &Entity<Chat>,
+) -> Div {
     let toggle = chat.clone();
     let id = |name: &str| SharedString::from(format!("{name}-{index}-{number}"));
     let (plus, minus) =
@@ -304,7 +438,7 @@ fn render_call(index: usize, number: usize, call: &ToolCall, open: bool, chat: &
                 .when(call.state == ToolState::Failed, |row| {
                     row.child(div().text_color(rgb(palette::REMOVED)).child("Falló"))
                 })
-                .when(call.state == ToolState::Running, |row| row.child(Spinner::new().xsmall()))
+                .when(live && call.state == ToolState::Running, |row| row.child(live::ring(12.)))
                 .child(chevron(open))
                 .on_click(move |_, _, cx| {
                     toggle.update(cx, |chat, cx| chat.toggle_activity(index, Some(number), cx));

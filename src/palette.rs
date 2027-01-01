@@ -24,6 +24,8 @@ pub const CONTEXT_OTHER: u32 = 0x9e9e9e;
 pub const CONTEXT_BUFFER: u32 = 0x666666;
 pub const CONTEXT_FREE: u32 = 0x404040;
 pub const SERIF: &str = "Georgia";
+/// Chat que ha acabado sin que se haya visto.
+pub const UNSEEN: u32 = 0x338ced;
 /// Cambios en archivos.
 pub const ADDED: u32 = 0x53c556;
 pub const REMOVED: u32 = 0xe5716f;

@@ -108,7 +108,7 @@ impl ToolCall {
         if self.is_command() {
             return text("description").or_else(|| text("command")).unwrap_or_else(|| "Comando".into());
         }
-        if self.name == crate::app_tools::move_tool() {
+        if crate::app_tools::is_move(&self.name) {
             return text("path").map_or_else(
                 || "Propuso mover el chat".into(),
                 |path| format!("Propuso mover el chat a {path}"),
@@ -133,6 +133,30 @@ impl ToolCall {
         }
     }
 
+    /// Lo que está haciendo, para la línea que se ve mientras trabaja.
+    pub fn doing(&self) -> String {
+        let text = |key: &str| self.input[key].as_str().map(first_line).filter(|text| !text.is_empty());
+        let with = |verb: &str, detail: Option<String>| match detail {
+            Some(detail) => format!("{verb} «{detail}»"),
+            None => format!("{verb}…"),
+        };
+        if crate::app_tools::is_move(&self.name) {
+            return "Proponiendo mover el chat".into();
+        }
+        match (self.name.as_str(), self.file()) {
+            ("Read", Some(file)) => format!("Leyendo {file}"),
+            ("Write", Some(file)) => format!("Escribiendo {file}"),
+            (_, Some(file)) => format!("Editando {file}"),
+            ("Bash" | "PowerShell", _) => with("Ejecutando", text("description").or_else(|| text("command"))),
+            ("Grep" | "Glob" | "LS", _) => with("Buscando", text("pattern")),
+            ("WebSearch" | "WebFetch", _) => {
+                with("Consultando la web", text("query").or_else(|| text("url")))
+            }
+            ("Agent" | "Task", _) => with("Trabajando con un agente", text("description")),
+            (name, _) => format!("Usando {}", tool_label(name)),
+        }
+    }
+
     /// Lo que se pidió, completo: el comando o los datos de la herramienta. Vacío si ya lo dice el título.
     pub fn request(&self) -> String {
         if self.is_command() {
@@ -142,6 +166,16 @@ impl ToolCall {
             return String::new();
         }
         crate::protocol::permission_detail(&self.input)
+    }
+}
+
+/// Lo que hace Claude mientras genera los datos de una herramienta.
+pub fn preparing(tool: &str) -> &'static str {
+    match tool {
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "Preparando los cambios",
+        "Bash" | "PowerShell" => "Preparando un comando",
+        tool if crate::plan::is_update(tool) => "Organizando los pasos",
+        _ => "Preparando el siguiente paso",
     }
 }
 
@@ -185,7 +219,7 @@ pub fn summary(calls: &[ToolCall]) -> String {
             "Grep" | "Glob" | "LS" => Kind::Search,
             "WebSearch" | "WebFetch" => Kind::Web,
             "Agent" | "Task" => Kind::Agent,
-            name if name == crate::app_tools::move_tool() => Kind::Move,
+            name if crate::app_tools::is_move(name) => Kind::Move,
             name => Kind::Other(tool_label(name)),
         };
         let index = groups.iter().position(|(other, ..)| *other == kind).unwrap_or_else(|| {
@@ -435,6 +469,16 @@ mod tests {
         assert_eq!(call("Read", json!({ "file_path": "/x/a.rs" })).title(), "Leyó a.rs");
         assert_eq!(call("Grep", json!({ "pattern": "foo" })).title(), "Grep: foo");
         assert_eq!(call("Bash", json!({})).title(), "Comando");
+    }
+
+    #[test]
+    fn says_what_it_is_doing() {
+        let doing = |name, input| call(name, input).doing();
+        assert_eq!(doing("Edit", json!({ "file_path": "/x/a.rs" })), "Editando a.rs");
+        assert_eq!(doing("Bash", json!({ "command": "ls", "description": "Lista" })), "Ejecutando «Lista»");
+        assert_eq!(doing("WebSearch", json!({})), "Consultando la web…");
+        assert_eq!(doing("mcp__docs__read_page", json!({})), "Usando read page");
+        assert_eq!(preparing("Write"), "Preparando los cambios");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! La ventana: estado del chat, eventos de Claude Code y disposición de las columnas.
 
 use std::{
-    collections::VecDeque,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -16,6 +16,7 @@ use gpui_kit::{
         menu::DropdownMenu as _,
         notification::Notification,
         scroll::ScrollableElement as _,
+        tooltip::Tooltip,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -23,24 +24,24 @@ use gpui_kit::{
 };
 
 use crate::{
-    composer::{Attachment, Composer, ComposerState},
+    composer::{Attachment, Composer, ComposerState, Draft, Setup, replace_text},
+    conversation::{Conversation, HISTORY_LIMIT, Mark, changed_files},
     details::{self, Details},
     icons::{self, ButtonExt as _, IconName, button, icon_button},
+    live::{self, Placement},
     menu::{self, Menu},
     palette,
     panel::{self, Panel, Target},
-    request::{self, Answers},
+    request,
     sidebar::{self, Sidebar},
     smooth_scroll::SmoothScroll,
-    transcript::{self, Activity, Entry},
+    transcript::{self, Entry, Live},
     usage_meter,
 };
-use agent_lite_core::{
-    activity::{self, FileChange},
+use claulite_core::{
     app_tools, git,
-    history::{self, HistoryEntry, Index, SessionInfo},
-    info::Applied,
-    protocol::{self, Event, PermissionRequest, Query},
+    history::{self, Index, SessionInfo},
+    protocol::{self, Event, Query},
     session::{self, Options, Resume, SavedChat, Session},
     settings::{Settings, new_scratch_folder},
     time::Timestamp,
@@ -48,14 +49,12 @@ use agent_lite_core::{
     usage::Usage,
 };
 
-actions!(agent_lite, [NewChat, FocusSearch, OpenChanges, OpenFiles, AttachFiles]);
+actions!(claulite, [NewChat, FocusSearch, OpenChanges, OpenFiles, AttachFiles]);
 
 /// Tiempo mínimo que un permiso debe estar a la vista antes de poder contestarlo. Claude pide el
 /// siguiente en cuanto se responde, y un doble clic aprobaría algo que no se ha llegado a leer.
 const READ_DELAY: Duration = Duration::from_millis(700);
 
-/// Entradas que se cargan de un chat anterior: Claude conserva el resto, pero mostrarlas gastaría RAM.
-const HISTORY_LIMIT: usize = 400;
 /// Ancho del cuadro de mensaje; el texto va un poco más adentro.
 const COLUMN: f32 = 768.;
 const TEXT_INSET: f32 = 20.;
@@ -70,26 +69,21 @@ const MIN_CHAT: f32 = 420.;
 /// Al volver a la ventana se consulta otra vez el uso si tiene más de este tiempo.
 const USAGE_AGE: Duration = Duration::from_secs(5 * 60);
 const RECENT_FOLDERS: usize = 12;
-/// Mientras Claude trabaja, el contexto se consulta como mucho cada este tiempo.
-const CONTEXT_AGE: Duration = Duration::from_secs(8);
 /// Espera antes de calcular el contexto de un chat guardado, por si solo se está pasando por él.
 const CONTEXT_DELAY: Duration = Duration::from_millis(400);
+
+/// Mientras Claude trabaja solo cambia el tiempo que lleva; la animación va en `live`.
+const TICK: Duration = Duration::from_secs(1);
+/// Cada cuánto se busca en el disco un chat recién empezado que aún no sale en la lista.
+const NEW_CHAT_AGE: Duration = Duration::from_secs(1);
 
 /// Sitio al que se puede volver con las flechas.
 #[derive(Clone, PartialEq)]
 enum Place {
     New(Option<PathBuf>),
+    /// Ya tiene mensajes, pero Claude Code aún no le ha dado identificador. Lleva su `key`.
+    Started(u64),
     Saved(String),
-}
-
-impl Place {
-    /// Un chat guardado puede haberse borrado desde que se vio.
-    fn is_available(&self, sidebar: &Sidebar) -> bool {
-        match self {
-            Place::New(_) => true,
-            Place::Saved(id) => sidebar.find(id).is_some(),
-        }
-    }
 }
 
 /// Datos de la carpeta que se leen del disco, fuera del hilo de la interfaz.
@@ -103,7 +97,6 @@ struct FolderFacts {
 }
 
 pub struct Chat {
-    folder: Option<PathBuf>,
     facts: FolderFacts,
     settings: Settings,
     pub sidebar: Sidebar,
@@ -113,9 +106,6 @@ pub struct Chat {
     search: Entity<InputState>,
     usage: Option<Usage>,
     user_name: Option<SharedString>,
-    /// Cálculo del contexto de un chat guardado.
-    context_task: Option<Task<()>>,
-    context_asked: Instant,
     /// Consulta con un proceso aparte, cuando no hay sesión.
     query_task: Option<Task<()>>,
     /// Última vez que se pidió el uso.
@@ -124,30 +114,24 @@ pub struct Chat {
     /// Recibe el foco al pulsar fuera de un campo de texto.
     content_focus: FocusHandle,
     index: Arc<Mutex<Index>>,
-    /// Chat que se ve, si ya está guardado.
-    current: Option<String>,
+    /// Lectura de la lista de chats.
+    listing: Option<Task<()>>,
     /// Chats vistos, para las flechas de la barra de título.
     trail: Trail<Place>,
-    /// Lectura en curso; al reemplazarla se cancela la anterior.
-    loading: Option<Task<()>>,
-    session: Option<Session>,
-    /// El proceso se está cerrando para volver a abrirse con otras opciones.
-    restarting: Option<Task<()>>,
-    events: Option<Task<()>>,
-    entries: Vec<Entry>,
-    /// Entrada en la que empezó la respuesta actual.
-    turn_start: usize,
-    list: ListState,
+    /// El chat que se ve.
+    shown: Conversation,
+    /// Los que siguen trabajando sin verse, y los que han acabado así hasta que se abren.
+    background: Vec<Conversation>,
+    next_key: u64,
+    /// Mensajes a medio escribir de chats en reposo. El de un chat nuevo no tiene identificador.
+    drafts: HashMap<Option<String>, Draft>,
+    /// Modelo indicado al arrancar. Vale hasta que se elige otro y no se guarda.
+    model_override: Option<String>,
     pub composer: Composer,
-    /// Puede haber varios a la vez si Claude lanza herramientas en paralelo.
-    permissions: VecDeque<PermissionRequest>,
-    answers: Answers,
-    /// Carpeta a la que se ha aceptado mover el chat cuando acabe la respuesta.
-    moving_to: Option<PathBuf>,
-    /// Momento en que apareció el permiso que se está mostrando.
-    shown_since: Instant,
-    busy: bool,
-    stopping: bool,
+    /// Animación de la línea que dice lo que hace, y el sitio en que va.
+    pub live: Entity<live::Live>,
+    placement: Placement,
+    ticking: Option<Task<()>>,
     _subscriptions: [Subscription; 4],
 }
 
@@ -203,8 +187,6 @@ impl Chat {
             }
         });
 
-        let list = ListState::new(0, ListAlignment::Top, px(400.));
-        list.set_follow_mode(FollowMode::Tail);
         let settings = Settings::load();
         let folder_search = cx.new(|cx| InputState::new(window, cx).placeholder("Busca carpetas"));
         let folder_events =
@@ -215,7 +197,7 @@ impl Chat {
                 }
                 InputEvent::PressEnter { .. } => {
                     let recent = this.sidebar.recent_folders(RECENT_FOLDERS);
-                    let rows = this.composer.folder_rows(this.folder.as_ref(), &recent, cx);
+                    let rows = this.composer.folder_rows(this.shown.folder.as_ref(), &recent, cx);
                     if let Some(action) = this.composer.menu.confirm(&rows) {
                         this.run_menu_action(&action, window, cx);
                     }
@@ -223,12 +205,17 @@ impl Chat {
                 }
                 _ => {}
             });
-        let mut composer = Composer::new(input, Menu::new(folder_search, cx));
-        composer.model = model_override.or_else(|| settings.model.clone());
-        composer.effort = settings.effort.clone();
+        let composer = Composer::new(input, Menu::new(folder_search, cx));
+        let setup =
+            Setup::new(model_override.clone().or_else(|| settings.model.clone()), settings.effort.clone());
+        let placement = Placement::default();
         let mut chat = Self {
             trail: Trail::new(Place::New(folder.clone())),
-            folder,
+            shown: Conversation::new(0, folder, setup),
+            background: Vec::new(),
+            next_key: 1,
+            drafts: HashMap::new(),
+            model_override,
             facts: FolderFacts::default(),
             settings,
             sidebar: Sidebar::default(),
@@ -238,28 +225,16 @@ impl Chat {
             search,
             usage: None,
             user_name: None,
-            context_task: None,
-            context_asked: Instant::now(),
             query_task: None,
             usage_asked: Instant::now(),
             scroll: SmoothScroll::default(),
             content_focus: cx.focus_handle(),
             index: Arc::default(),
-            current: None,
-            loading: None,
-            session: None,
-            restarting: None,
-            events: None,
-            entries: Vec::new(),
-            turn_start: 0,
-            list,
+            listing: None,
             composer,
-            permissions: VecDeque::new(),
-            answers: Answers::new(),
-            moving_to: None,
-            shown_since: Instant::now(),
-            busy: false,
-            stopping: false,
+            live: cx.new(|_| live::Live::new(placement.clone())),
+            placement,
+            ticking: None,
             _subscriptions: [input_events, search_events, folder_events, activation],
         };
         chat.refresh_sessions(cx);
@@ -268,11 +243,128 @@ impl Chat {
         chat.load_user_name(cx);
         // Al salir sí se espera, para que el chat quede bien cerrado.
         cx.on_app_quit(|chat, _| {
-            chat.session = None;
+            let all = std::iter::once(&mut chat.shown).chain(&mut chat.background);
+            session::close_all(all.filter_map(|talk| talk.session.take()).collect());
             async {}
         })
         .detach();
         chat
+    }
+
+    /// El chat con esa clave, se vea o no. Nada si ya se ha olvidado.
+    fn find(&mut self, key: u64) -> Option<&mut Conversation> {
+        std::iter::once(&mut self.shown).chain(&mut self.background).find(|talk| talk.key == key)
+    }
+
+    /// Chat vacío con las preferencias actuales.
+    fn blank(&mut self, folder: Option<PathBuf>) -> Conversation {
+        let model = self.model_override.clone().or_else(|| self.settings.model.clone());
+        let last = &self.shown.setup;
+        let setup = Setup {
+            // Los comandos pueden cambiar con la carpeta; los corrige su proceso al abrirse.
+            info: last.info.clone(),
+            applied: last.applied.clone(),
+            default_effort: last.default_effort.clone(),
+            ..Setup::new(model, self.settings.effort.clone())
+        };
+        let key = self.next_key;
+        self.next_key += 1;
+        Conversation::new(key, folder, setup)
+    }
+
+    /// Pasa a mostrar otro chat. El que se veía sigue en segundo plano si tiene algo en marcha.
+    fn show(&mut self, next: Conversation, window: &mut Window, cx: &mut Context<Self>) {
+        let mut left = std::mem::replace(&mut self.shown, next);
+        left.draft = Draft {
+            text: self.composer.input.read(cx).value(),
+            attachments: std::mem::take(&mut self.composer.attachments),
+        };
+        if left.is_active() {
+            self.background.push(left);
+        } else {
+            self.discard(left, cx);
+        }
+
+        let talk = &mut self.shown;
+        talk.unseen = false;
+        // Un permiso que esperaba se ve ahora por primera vez.
+        talk.shown_since = Instant::now();
+        let mut draft = std::mem::take(&mut talk.draft);
+        if draft.is_empty() {
+            draft = self.drafts.remove(&talk.id).unwrap_or_default();
+        }
+        self.composer.attachments = draft.attachments;
+        self.composer.input.update(cx, |input, cx| {
+            if input.value() != draft.text {
+                replace_text(input, draft.text, window, cx);
+            }
+        });
+        self.composer.text_changed();
+        self.panel.clear();
+        self.facts = FolderFacts::default();
+        self.refresh_facts(cx);
+        self.sync_working(cx);
+        cx.notify();
+    }
+
+    /// Olvida un chat en reposo: al volver a abrirlo se lee su registro.
+    fn discard(&mut self, mut talk: Conversation, cx: &mut Context<Self>) {
+        if let Some(session) = talk.session.take() {
+            close_session(session, cx);
+        }
+        talk.free_pictures(cx);
+        if !talk.draft.is_empty() {
+            self.drafts.insert(talk.id.take(), talk.draft);
+        }
+    }
+
+    /// Olvida los chats que no se ven y ya no tienen nada pendiente.
+    fn prune(&mut self, cx: &mut Context<Self>) {
+        let done =
+            self.background.extract_if(.., |talk| !talk.is_active() && !talk.unseen).collect::<Vec<_>>();
+        for talk in done {
+            self.discard(talk, cx);
+        }
+    }
+
+    /// Estado de los chats que no están en reposo.
+    fn marks(&self) -> HashMap<&str, Mark> {
+        std::iter::once(&self.shown)
+            .chain(&self.background)
+            .filter_map(|talk| Some((talk.id.as_deref()?, talk.mark()?)))
+            .collect()
+    }
+
+    /// Si Claude está trabajando en un chat guardado, avisa de que hay que detenerlo antes de tocar su registro.
+    fn is_free(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.shown.id.as_deref() == Some(id) {
+            return self.can_change(cx);
+        }
+        let busy = self.background.iter().any(|talk| talk.busy && talk.id.as_deref() == Some(id));
+        if busy {
+            let text = "Claude está trabajando en ese chat. Ábrelo y pulsa «Detener» antes de continuar.";
+            window.push_notification(Notification::warning(text), cx);
+        }
+        !busy
+    }
+
+    /// Animación y tiempo de la línea que dice lo que hace Claude: solo mientras trabaje en el chat que se ve.
+    fn sync_working(&mut self, cx: &mut Context<Self>) {
+        let busy = self.shown.busy;
+        self.live.update(cx, |live, cx| live.set_running(busy, cx));
+        if busy == self.ticking.is_some() {
+            return;
+        }
+        self.ticking = busy.then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
     }
 
     /// Vuelve a leer la lista de chats sin detener la interfaz.
@@ -280,29 +372,41 @@ impl Chat {
         let index = self.index.clone();
         let scan = cx
             .background_spawn(async move { index.lock().map(|mut index| index.scan()).unwrap_or_default() });
-        cx.spawn(async move |this, cx| {
+        self.listing = Some(cx.spawn(async move |this, cx| {
             let sessions = scan.await;
-            let _ = this.update(cx, |this, cx| {
+            let unlisted = this.update(cx, |this, cx| {
                 let was_orphan = this.orphan().is_some();
                 this.sidebar.set_sessions(sessions, &this.settings);
-                if was_orphan && this.orphan().is_none() && this.current.is_some() {
+                if was_orphan && this.orphan().is_none() && this.shown.id.is_some() {
                     this.refresh_facts(cx);
                     this.load_saved_context(cx);
                 }
                 cx.notify();
+                this.has_unlisted()
             });
-        })
-        .detach();
+            // Un chat recién empezado no está en la lista hasta que Claude Code escribe su registro.
+            if matches!(unlisted, Ok(true)) {
+                cx.background_executor().timer(NEW_CHAT_AGE).await;
+                let _ = this.update(cx, |this, cx| this.refresh_sessions(cx));
+            }
+        }));
+    }
+
+    fn has_unlisted(&self) -> bool {
+        std::iter::once(&self.shown)
+            .chain(&self.background)
+            .filter(|talk| talk.busy)
+            .any(|talk| talk.id.as_deref().is_some_and(|id| self.sidebar.find(id).is_none()))
     }
 
     /// El chat que se ve, si su carpeta ya no existe y por eso solo se puede leer.
     fn orphan(&self) -> Option<&SessionInfo> {
-        self.sidebar.find(self.current.as_deref()?).filter(|session| session.orphan)
+        self.sidebar.find(self.shown.id.as_deref()?).filter(|session| session.orphan)
     }
 
     /// Rama, instrucciones y memoria de la carpeta actual.
     fn refresh_facts(&mut self, cx: &mut Context<Self>) {
-        let Some(folder) = self.folder.clone() else {
+        let Some(folder) = self.shown.folder.clone() else {
             self.facts = FolderFacts::default();
             return;
         };
@@ -324,7 +428,7 @@ impl Chat {
             let facts = read.await;
             let _ = this.update(cx, |this, cx| {
                 // Mientras se leía se pudo cambiar de carpeta.
-                if this.folder.as_ref() == Some(&folder) {
+                if this.shown.folder.as_ref() == Some(&folder) {
                     this.facts = facts;
                     cx.notify();
                 }
@@ -344,12 +448,15 @@ impl Chat {
             let _ = this.update(cx, |this, cx| {
                 this.query_task = None;
                 for event in events {
+                    let setup = &mut this.shown.setup;
+                    if let Event::Applied(applied) = &event {
+                        setup.default_effort = applied.effort.clone();
+                    }
                     match event {
-                        Event::Applied(applied) => {
-                            this.composer.default_effort = applied.effort.clone();
-                            this.handle(Event::Applied(applied), cx);
-                        }
-                        event => this.handle(event, cx),
+                        Event::Usage(usage) => this.set_usage(usage),
+                        // Si ya tiene su proceso, lo que dice él es más exacto.
+                        event if this.shown.session.is_none() => this.shown.handle(event),
+                        _ => {}
                     }
                 }
                 cx.notify();
@@ -358,13 +465,18 @@ impl Chat {
         cx.notify();
     }
 
+    /// Si una consulta falla se conserva el último dato conocido.
+    fn set_usage(&mut self, usage: Option<Usage>) {
+        self.usage = usage.or(self.usage.take());
+    }
+
     /// Consulta el uso del plan. Con un chat en marcha se lo pregunta a su proceso, para no abrir otro.
     pub fn refresh_usage(&mut self, cx: &mut Context<Self>) {
         self.usage_asked = Instant::now();
-        match &mut self.session {
+        match &mut self.shown.session {
             Some(session) => session.ask(&Query::Usage),
             // Si la primera consulta falló, aún faltan los modelos.
-            None if self.composer.info.models.is_empty() => {
+            None if self.shown.setup.info.models.is_empty() => {
                 self.query_without_session(&[Query::Info, Query::Applied, Query::Usage], cx);
             }
             None => self.query_without_session(&[Query::Usage], cx),
@@ -384,34 +496,34 @@ impl Chat {
     }
 
     pub fn refresh_context(&mut self, cx: &mut Context<Self>) {
-        self.context_asked = Instant::now();
-        if let Some(session) = &mut self.session {
-            session.ask(&Query::Context);
-        } else if self.composer.context.is_none() && self.context_task.is_none() {
+        let talk = &mut self.shown;
+        if !talk.ask_context() && talk.setup.context.is_none() && talk.context_task.is_none() {
             self.load_saved_context(cx);
         }
     }
 
-    /// Calcula el contexto de un chat guardado sin reanudarlo de verdad.
+    /// Calcula el contexto del chat que se ve sin reanudarlo de verdad.
     fn load_saved_context(&mut self, cx: &mut Context<Self>) {
-        let (Some(folder), Some(id)) = (self.folder.clone(), self.current.clone()) else { return };
+        let talk = &mut self.shown;
+        let (Some(folder), Some(id)) = (talk.folder.clone(), talk.id.clone()) else { return };
         if !folder.is_dir() {
             return;
         }
-        self.composer.context_loading = true;
-        let chat = SavedChat { folder, id };
-        self.context_task = Some(cx.spawn(async move |this, cx| {
+        talk.setup.context_loading = true;
+        let (key, chat) = (talk.key, SavedChat { folder, id });
+        talk.context_task = Some(cx.spawn(async move |this, cx| {
             // Al cambiar de chat se suelta esta tarea y no llega a abrirse ningún proceso.
             cx.background_executor().timer(CONTEXT_DELAY).await;
             let fetch =
                 cx.background_executor().spawn(async move { session::fetch(&[Query::Context], Some(&chat)) });
             let events = fetch.await;
             let _ = this.update(cx, |this, cx| {
-                this.context_task = None;
-                this.composer.context_loading = false;
+                let Some(talk) = this.find(key) else { return };
+                talk.context_task = None;
+                talk.setup.context_loading = false;
                 // Si ya se envió un mensaje, el dato de la sesión es más reciente.
-                if this.session.is_none() {
-                    events.into_iter().for_each(|event| this.handle(event, cx));
+                if talk.session.is_none() {
+                    events.into_iter().for_each(|event| talk.handle(event));
                 }
                 cx.notify();
             });
@@ -470,13 +582,18 @@ impl Chat {
     }
 
     fn delete(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_free(&info.id, window, cx) {
+            return;
+        }
         let mut closing = None;
-        if self.current.as_ref() == Some(&info.id) {
-            if !self.can_leave(cx) {
-                return;
-            }
-            closing = self.session.take();
+        if self.shown.id.as_ref() == Some(&info.id) {
+            closing = self.shown.session.take();
             self.new_chat(None, window, cx);
+        }
+        if let Some(index) = self.background_index(&info.id) {
+            let mut talk = self.background.remove(index);
+            closing = closing.or(talk.session.take());
+            self.discard(talk, cx);
         }
         let id = info.id.clone();
         let remove = cx.background_spawn(async move {
@@ -488,6 +605,7 @@ impl Chat {
             let result = remove.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
+                    this.drafts.remove(&Some(id.clone()));
                     if this.settings.pinned.contains(&id) {
                         this.toggle_pinned(&id, cx);
                     }
@@ -499,42 +617,36 @@ impl Chat {
         .detach();
     }
 
+    fn background_index(&self, id: &str) -> Option<usize> {
+        self.background.iter().position(|talk| talk.id.as_deref() == Some(id))
+    }
+
     /// Elige a mano la carpeta en la que debe continuar un chat.
     pub fn pick_new_folder(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pick_paths(true, "Mover aquí", window, cx, move |this, mut paths, window, cx| {
-            let is_current = this.current.as_ref() == Some(&id);
-            // Con el selector abierto pudo empezar otra respuesta.
-            if !is_current || this.can_leave(cx) {
+            if this.is_free(&id, window, cx) {
                 this.move_chat(id, paths.remove(0), window, cx);
             }
         });
     }
 
-    /// Mueve el chat si se aceptó y la respuesta ya ha acabado.
-    fn finish_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        if let (Some(folder), Some(id)) = (self.moving_to.take(), self.current.clone()) {
-            self.move_chat(id, folder, window, cx);
-            // Al cerrar el proceso se pierde la consulta que se le acababa de hacer.
-            self.refresh_usage(cx);
-        }
-    }
-
-    /// Hace que un chat guardado continúe en otra carpeta. Si es el que se ve, no debe haber una respuesta en curso.
+    /// Hace que un chat guardado continúe en otra carpeta. No debe haber una respuesta en curso.
     fn move_chat(&mut self, id: String, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let mut closing = None;
-        if self.current.as_ref() == Some(&id) {
-            if self.restarting.is_some() {
+        let (mut closing, mut key) = (None, None);
+        let open = std::iter::once(&mut self.shown).chain(&mut self.background);
+        if let Some(talk) = open.into_iter().find(|talk| talk.id.as_ref() == Some(&id)) {
+            if talk.restarting {
                 return;
             }
-            closing = self.session.take();
-            self.events = None;
+            closing = talk.session.take();
+            talk.events = None;
+            // Impide enviar mensajes hasta que el chat esté en su sitio.
+            talk.restarting = true;
+            key = Some(talk.key);
         }
         let index = self.index.clone();
         let relocate = cx.background_spawn({
-            let (id, folder) = (id.clone(), folder.clone());
+            let folder = folder.clone();
             async move {
                 // Hasta que su proceso no termina, el chat consta como abierto y se sigue escribiendo en él.
                 drop(closing);
@@ -545,19 +657,17 @@ impl Chat {
                 Ok::<_, String>(index.scan())
             }
         });
-        let is_current = self.current.as_ref() == Some(&id);
-        let task = cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = relocate.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if is_current {
-                    this.restarting = None;
+                if let Some(talk) = key.and_then(|key| this.find(key)) {
+                    talk.restarting = false;
                 }
                 match result {
                     Ok(sessions) => {
                         this.sidebar.set_sessions(sessions, &this.settings);
-                        // Mientras tanto se pudo abrir otro chat.
-                        if this.current.as_ref() == Some(&id) {
-                            this.enter_folder(folder, window, cx);
+                        if let Some(key) = key {
+                            this.enter_folder(key, folder, window, cx);
                         }
                     }
                     Err(error) => {
@@ -565,22 +675,23 @@ impl Chat {
                         window.push_notification(Notification::error(error), cx);
                     }
                 }
+                this.prune(cx);
                 cx.notify();
             });
-        });
-        if is_current {
-            // Impide enviar mensajes hasta que el chat esté en su sitio.
-            self.restarting = Some(task);
-        } else {
-            task.detach();
-        }
+        })
+        .detach();
         cx.notify();
     }
 
-    /// El chat que se ve ya está en otra carpeta: pone al día lo que depende de ella.
-    fn enter_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.notice(format!("El chat continúa en {}", folder.display()), false);
-        self.list.scroll_to_end();
+    /// Un chat abierto ya está en otra carpeta: pone al día lo que depende de ella.
+    fn enter_folder(&mut self, key: u64, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(talk) = self.find(key) else { return };
+        talk.notice(format!("El chat continúa en {}", folder.display()), false);
+        talk.list.scroll_to_end();
+        talk.folder = Some(folder.clone());
+        if self.shown.key != key {
+            return;
+        }
         self.panel.change_folder(&folder);
         self.set_folder(Some(folder), cx);
         if self.panel.shows_changes() {
@@ -590,252 +701,162 @@ impl Chat {
         self.focus_input(window, cx);
     }
 
-    /// Cambiar de chat cierra el proceso actual, así que no se permite a mitad de una respuesta.
-    fn can_leave(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.busy {
-            self.notice("Claude está trabajando. Pulsa «Detener» antes de continuar.", false);
-            self.list.scroll_to_end();
+    /// Cambiar las opciones del chat que se ve cierra su proceso, así que no se permite a mitad de una respuesta.
+    fn can_change(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.shown.busy {
+            self.shown.notice("Claude está trabajando. Pulsa «Detener» antes de continuar.", false);
+            self.shown.list.scroll_to_end();
             cx.notify();
         }
-        !self.busy
+        !self.shown.busy
     }
 
     pub fn new_chat(&mut self, folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_leave(cx) {
-            self.reset(cx);
-            // La carpeta de un chat sin proyecto es solo suya: el siguiente estrena otra.
-            let reusable = |folder: &PathBuf| !sidebar::is_scratch(folder) && folder.is_dir();
-            let folder = folder.or(self.folder.take().filter(reusable));
-            self.set_folder(folder, cx);
-            self.trail_new();
-            self.focus_input(window, cx);
-        }
+        // La carpeta de un chat sin proyecto es solo suya: el siguiente estrena otra.
+        let reusable = |folder: &PathBuf| !sidebar::is_scratch(folder) && folder.is_dir();
+        let folder = folder.or(self.shown.folder.clone().filter(reusable));
+        self.show_new(folder, window, cx);
+        self.trail_new();
+    }
+
+    fn show_new(&mut self, folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let talk = self.blank(folder);
+        self.show(talk, window, cx);
+        self.focus_input(window, cx);
     }
 
     fn set_folder(&mut self, folder: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.folder = folder;
+        self.shown.folder = folder;
         self.facts = FolderFacts::default();
         self.refresh_facts(cx);
     }
 
     /// Apunta que se está en un chat nuevo. Si ya se estaba en otro sin empezar, lo sustituye.
     fn trail_new(&mut self) {
-        let place = Place::New(self.folder.clone());
+        let place = Place::New(self.shown.folder.clone());
         match self.trail.current() {
             Place::New(_) => self.trail.replace(place),
-            Place::Saved(_) => self.trail.visit(place),
+            _ => self.trail.visit(place),
+        }
+    }
+
+    /// Un chat guardado puede haberse borrado desde que se vio.
+    fn is_available(&self, place: &Place) -> bool {
+        match place {
+            Place::New(_) => true,
+            Place::Started(key) => self.background.iter().any(|talk| talk.key == *key),
+            Place::Saved(id) => self.sidebar.find(id).is_some() || self.background_index(id).is_some(),
         }
     }
 
     /// Va al chat visto antes o después del actual.
     fn navigate(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
-        let reachable = self.trail.peek(direction, |place| place.is_available(&self.sidebar)).is_some();
-        if !reachable || !self.can_leave(cx) {
+        let Some(place) = self.trail.peek(direction, |place| self.is_available(place)).cloned() else {
             return;
-        }
-        match self.trail.go(direction, |place| place.is_available(&self.sidebar)).cloned() {
-            Some(Place::New(folder)) => {
-                self.reset(cx);
-                self.set_folder(folder, cx);
-                self.focus_input(window, cx);
-            }
-            Some(Place::Saved(id)) => {
-                if let Some(info) = self.sidebar.find(&id).cloned() {
-                    self.show_chat(info, window, cx);
+        };
+        self.trail.go(direction, |other| *other == place);
+        match place {
+            Place::New(folder) => self.show_new(folder, window, cx),
+            Place::Started(key) => {
+                if let Some(index) = self.background.iter().position(|talk| talk.key == key) {
+                    self.bring_back(index, window, cx);
                 }
             }
-            None => {}
+            Place::Saved(id) => self.show_chat(&id, window, cx),
         }
     }
 
     pub fn open(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current.as_ref() == Some(&info.id) || !self.can_leave(cx) {
-            return;
+        if self.shown.id.as_ref() != Some(&info.id) {
+            self.trail.visit(Place::Saved(info.id.clone()));
+            self.show_chat(&info.id, window, cx);
         }
-        self.trail.visit(Place::Saved(info.id.clone()));
-        self.show_chat(info, window, cx);
     }
 
-    fn show_chat(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset(cx);
-        self.set_folder(Some(info.folder), cx);
-        self.current = Some(info.id);
-        self.load_saved_context(cx);
+    /// Muestra un chat que estaba en segundo plano, tal como está.
+    fn bring_back(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let talk = self.background.remove(index);
+        self.show(talk, window, cx);
+        if self.shown.session.is_none() {
+            self.load_saved_context(cx);
+        }
         self.focus_input(window, cx);
+    }
+
+    fn show_chat(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.background_index(id) {
+            self.bring_back(index, window, cx);
+            return;
+        }
+        let Some(info) = self.sidebar.find(id).cloned() else { return };
+        let mut talk = self.blank(Some(info.folder));
+        talk.id = Some(info.id);
+        let key = talk.key;
         let load = cx.background_spawn(async move { history::load(&info.path, HISTORY_LIMIT) });
-        self.loading = Some(cx.spawn(async move |this, cx| {
+        talk.loading = Some(cx.spawn(async move |this, cx| {
             let loaded = load.await;
             let _ = this.update(cx, |this, cx| {
-                this.loading = None;
+                let Some(talk) = this.find(key) else { return };
+                talk.loading = None;
                 match loaded {
-                    Ok((entries, truncated)) => this.show_history(entries, truncated),
-                    Err(error) => this.notice(format!("No pude leer este chat: {error}"), true),
+                    Ok((entries, truncated)) => talk.show_history(entries, truncated),
+                    Err(error) => talk.notice(format!("No pude leer este chat: {error}"), true),
                 }
                 cx.notify();
             });
         }));
+        self.show(talk, window, cx);
+        self.load_saved_context(cx);
+        self.focus_input(window, cx);
     }
 
-    fn show_history(&mut self, entries: Vec<HistoryEntry>, truncated: bool) {
-        if truncated {
-            self.notice(
-                format!("Se muestran las últimas {HISTORY_LIMIT} entradas. Claude recuerda también las anteriores."),
-                false,
-            );
-        }
-        let mut answered_at = None;
-        for entry in entries {
-            match entry {
-                HistoryEntry::User { text, pictures, at } => {
-                    self.finish_turn(answered_at.take());
-                    self.turn_start = self.entries.len();
-                    self.push(Entry::User {
-                        text: text.into(),
-                        pictures: pictures.into_iter().filter_map(transcript::to_image).collect(),
-                        at,
-                    });
+    /// Cierra el proceso de un chat en reposo; el próximo mensaje abre otro, con las opciones que tenga entonces.
+    fn close_process(&mut self, key: u64, cx: &mut Context<Self>) {
+        let Some(talk) = self.find(key) else { return };
+        let Some(session) = talk.session.take() else { return };
+        talk.events = None;
+        // Hasta que no se cierra, el chat consta como abierto y se seguiría en una copia.
+        talk.restarting = true;
+        let close = cx.background_spawn(async move { drop(session) });
+        cx.spawn(async move |this, cx| {
+            close.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(talk) = this.find(key) {
+                    talk.restarting = false;
                 }
-                HistoryEntry::Assistant { text, at } => {
-                    answered_at = at;
-                    self.push(Entry::Assistant(text));
-                }
-                HistoryEntry::Tool(call) => self.push_call(*call),
-            }
-        }
-        self.finish_turn(answered_at);
-        self.list.scroll_to_end();
-    }
-
-    fn push(&mut self, entry: Entry) {
-        let end = self.entries.len();
-        self.entries.push(entry);
-        self.list.splice(end..end, 1);
-    }
-
-    fn remeasure(&self, index: usize) {
-        self.list.remeasure_items(index..index + 1);
-    }
-
-    /// Las herramientas seguidas se agrupan en una sola entrada.
-    fn push_call(&mut self, call: activity::ToolCall) {
-        if !matches!(self.entries.last(), Some(Entry::Activity(_))) {
-            self.push(Entry::Activity(Activity::default()));
-        }
-        if let Some(Entry::Activity(activity)) = self.entries.last_mut() {
-            activity.push(call);
-        }
-        self.remeasure(self.entries.len() - 1);
-    }
-
-    /// Cierra una respuesta: archivos modificados, hora y botón para copiarla.
-    fn finish_turn(&mut self, at: Option<Timestamp>) {
-        let turn = &self.entries[self.turn_start..];
-        let files = changed_files(turn);
-        let answer = turn.iter().rev().find_map(|entry| match entry {
-            Entry::Assistant(text) => Some(SharedString::from(text.clone())),
-            _ => None,
-        });
-        if !files.is_empty() {
-            self.push(Entry::Changes { files, open: false });
-        }
-        if let Some(text) = answer {
-            self.push(Entry::Footer { text, at });
-        }
-    }
-
-    fn notice(&mut self, text: impl Into<SharedString>, is_error: bool) {
-        self.push(Entry::Notice { text: text.into(), is_error });
+                this.prune(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_activity(&mut self, index: usize, call: Option<usize>, cx: &mut Context<Self>) {
-        if let Some(Entry::Activity(activity)) = self.entries.get_mut(index) {
-            activity.toggle(call);
-            // Lo que se abre debe quedarse donde se ha pulsado, no saltar al final.
-            self.list.pause_following_tail();
-            self.remeasure(index);
-            cx.notify();
-        }
+        self.shown.toggle_activity(index, call);
+        cx.notify();
+    }
+
+    pub fn toggle_plan(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.shown.toggle_plan(index);
+        cx.notify();
     }
 
     pub fn show_all_files(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(Entry::Changes { open, .. }) = self.entries.get_mut(index) {
-            *open = true;
-            self.list.pause_following_tail();
-            self.remeasure(index);
-            cx.notify();
-        }
-    }
-
-    fn close_session(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.session.take() {
-            // El cierre espera a Claude Code: fuera del hilo de la interfaz para no congelarla.
-            cx.background_spawn(async move { drop(session) }).detach();
-        }
-    }
-
-    /// Cierra el proceso para que el próximo mensaje lo abra con las opciones nuevas.
-    fn restart_session(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.take() else { return };
-        self.events = None;
-        let close = cx.background_spawn(async move { drop(session) });
-        // Hasta que no se cierra, el chat consta como abierto y se seguiría en una copia.
-        self.restarting = Some(cx.spawn(async move |this, cx| {
-            close.await;
-            let _ = this.update(cx, |this, cx| {
-                this.restarting = None;
-                cx.notify();
-            });
-        }));
-    }
-
-    /// Cierra el proceso y vacía la conversación.
-    fn reset(&mut self, cx: &mut Context<Self>) {
-        self.events = None;
-        self.close_session(cx);
-        self.loading = None;
-        self.current = None;
-        // Las imágenes descodificadas se quedarían en memoria.
-        for entry in self.entries.drain(..) {
-            let pictures = match entry {
-                Entry::User { pictures, .. } => pictures,
-                Entry::Activity(activity) => activity.pictures,
-                _ => continue,
-            };
-            for picture in pictures {
-                picture.remove_asset(cx);
-            }
-        }
-        self.turn_start = 0;
-        self.list.reset(0);
-        self.panel.clear();
-        self.permissions.clear();
-        self.answers.clear();
-        self.moving_to = None;
-        self.context_task = None;
-        self.composer.context_loading = false;
-        self.composer.context = None;
-        self.composer.extra_folders.clear();
-        // El permiso para trabajar sin preguntar se da a un chat, no a todos.
-        self.composer.mode = "default".into();
-        self.busy = false;
-        self.stopping = false;
+        self.shown.show_all_files(index);
         cx.notify();
     }
 
     /// Empieza un chat en otra carpeta o, sin indicarla, en una propia.
     pub fn use_folder(&mut self, folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let same = match (&self.folder, &folder) {
+        let same = match (&self.shown.folder, &folder) {
             (Some(current), Some(folder)) => sidebar::same_folder(current, folder),
             (None, None) => true,
             _ => false,
         };
-        if same || !self.can_leave(cx) {
-            return;
+        if !same {
+            self.show_new(folder, window, cx);
+            self.trail_new();
         }
-        self.reset(cx);
-        self.set_folder(folder, cx);
-        self.trail_new();
-        self.focus_input(window, cx);
     }
 
     pub fn run_menu_action(&mut self, action: &menu::Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -850,11 +871,9 @@ impl Chat {
     }
 
     pub fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_leave(cx) {
-            self.pick_paths(true, "Usar esta carpeta", window, cx, |this, mut paths, window, cx| {
-                this.use_folder(Some(paths.remove(0)), window, cx);
-            });
-        }
+        self.pick_paths(true, "Usar esta carpeta", window, cx, |this, mut paths, window, cx| {
+            this.use_folder(Some(paths.remove(0)), window, cx);
+        });
     }
 
     /// Muestra el selector del sistema. No llama a `then` si se cancela.
@@ -888,19 +907,24 @@ impl Chat {
     }
 
     pub fn pick_extra_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_leave(cx) {
-            self.pick_paths(true, "Dar acceso a esta carpeta", window, cx, |this, paths, _, cx| {
-                this.composer.extra_folders.extend(paths);
-                this.restart_session(cx);
-                cx.notify();
-            });
+        if !self.can_change(cx) {
+            return;
         }
+        let key = self.shown.key;
+        self.pick_paths(true, "Dar acceso a esta carpeta", window, cx, move |this, paths, _, cx| {
+            // El acceso es para el chat en el que se pidió.
+            if this.shown.key == key && this.can_change(cx) {
+                this.shown.setup.extra_folders.extend(paths);
+                this.close_process(key, cx);
+                cx.notify();
+            }
+        });
     }
 
     pub fn remove_folder(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.can_leave(cx) {
-            self.composer.extra_folders.remove(index);
-            self.restart_session(cx);
+        if self.can_change(cx) {
+            self.shown.setup.extra_folders.remove(index);
+            self.close_process(self.shown.key, cx);
             cx.notify();
         }
     }
@@ -915,7 +939,7 @@ impl Chat {
         for path in paths {
             match Composer::read_attachment(path) {
                 Some(Ok(attachment)) => self.composer.attachments.push(attachment),
-                Some(Err(error)) => self.notice(error, true),
+                Some(Err(error)) => self.shown.notice(error, true),
                 None => mentions.push_str(&format!("@\"{}\" ", path.display())),
             }
         }
@@ -923,7 +947,7 @@ impl Chat {
             self.composer.input.update(cx, |input, cx| {
                 let text = input.value();
                 let space = if text.is_empty() || text.ends_with(char::is_whitespace) { "" } else { " " };
-                input.set_value(format!("{text}{space}{mentions}"), window, cx);
+                replace_text(input, format!("{text}{space}{mentions}"), window, cx);
             });
         }
         self.focus_input(window, cx);
@@ -954,21 +978,21 @@ impl Chat {
     }
 
     pub fn start_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.input.update(cx, |input, cx| input.set_value("/", window, cx));
+        self.composer.input.update(cx, |input, cx| replace_text(input, "/", window, cx));
         self.composer.text_changed();
         self.focus_input(window, cx);
         cx.notify();
     }
 
     pub fn move_command(&mut self, step: isize, cx: &mut Context<Self>) {
-        if self.composer.step_command(step, cx) {
+        if self.composer.step_command(step, &self.shown.setup.info, cx) {
             cx.stop_propagation();
             cx.notify();
         }
     }
 
     pub fn dismiss_commands(&mut self, cx: &mut Context<Self>) {
-        if self.composer.dismiss(cx) {
+        if self.composer.dismiss(&self.shown.setup.info, cx) {
             cx.stop_propagation();
             cx.notify();
         }
@@ -980,42 +1004,43 @@ impl Chat {
 
     pub fn set_mode(&mut self, mode: String, cx: &mut Context<Self>) {
         // Con una sesión en marcha, el modo cambia cuando Claude Code lo confirma.
-        match &mut self.session {
+        match &mut self.shown.session {
             Some(session) => session.ask(&Query::SetMode(mode)),
-            None => self.composer.mode = mode,
+            None => self.shown.setup.mode = mode,
         }
         cx.notify();
     }
 
     /// Sin modelo se usa el que tenga configurado Claude Code.
     pub fn set_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
-        if let Some(session) = &mut self.session {
+        if let Some(session) = &mut self.shown.session {
             session.ask(&Query::SetModel(model.clone().unwrap_or_else(|| "default".into())));
             session.ask(&Query::Applied);
         }
-        self.composer.model = model.clone();
+        self.shown.setup.model = model.clone();
+        self.model_override = None;
         self.change_settings(&|settings| settings.model = model.clone(), cx);
     }
 
     pub fn set_effort(&mut self, effort: String, cx: &mut Context<Self>) {
-        if let Some(session) = &mut self.session {
+        if let Some(session) = &mut self.shown.session {
             session.ask(&Query::SetEffort(effort.clone()));
             session.ask(&Query::Applied);
         }
-        self.composer.effort = Some(effort.clone());
+        self.shown.setup.effort = Some(effort.clone());
         self.change_settings(&|settings| settings.effort = Some(effort.clone()), cx);
     }
 
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.input.read(cx).value().trim().to_string();
         // Con la lista de comandos abierta, Intro completa el resaltado; otra vez Intro lo envía.
-        if let Some(command) = self.composer.selected_command(cx)
+        if let Some(command) = self.composer.selected_command(&self.shown.setup.info, cx)
             && text != format!("/{}", command.name)
         {
             self.composer.accept_command(&command.name, window, cx);
             return;
         }
-        if self.permissions.front().is_some_and(|request| !protocol::questions(request).is_empty()) {
+        if self.shown.permissions.front().is_some_and(|request| !protocol::questions(request).is_empty()) {
             if !text.is_empty() {
                 self.answer_with_text(text, window, cx);
             }
@@ -1026,10 +1051,10 @@ impl Chat {
 
     fn send_message(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let nothing = text.is_empty() && self.composer.attachments.is_empty();
-        if nothing || self.busy || self.loading.is_some() || self.restarting.is_some() {
+        if nothing || self.shown.is_active() || self.shown.loading.is_some() {
             return;
         }
-        let folder = match &self.folder {
+        let folder = match &self.shown.folder {
             Some(folder) => folder.clone(),
             None => match new_scratch_folder() {
                 Ok(folder) => {
@@ -1037,54 +1062,53 @@ impl Chat {
                     folder
                 }
                 Err(error) => {
-                    self.notice(format!("No pude crear una carpeta para el chat: {error}"), true);
+                    self.shown.notice(format!("No pude crear una carpeta para el chat: {error}"), true);
                     cx.notify();
                     return;
                 }
             },
         };
         // El proceso se abre con el primer mensaje para no gastar memoria antes.
-        if self.session.is_none() && !self.start_session(&folder, window, cx) {
-            self.list.scroll_to_end();
+        if self.shown.session.is_none() && !self.start_session(&folder, window, cx) {
+            self.shown.list.scroll_to_end();
             cx.notify();
             return;
         }
         let pictures = self.composer.pictures();
-        if let Some(session) = &self.session {
+        if let Some(session) = &self.shown.session {
             session.send(protocol::user_message(&text, &pictures));
         }
         self.composer.attachments.clear();
         self.composer.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.focus_input(window, cx);
         let pictures = pictures.into_iter().filter_map(transcript::to_image).collect();
-        self.turn_start = self.entries.len();
-        self.push(Entry::User { text: text.into(), pictures, at: Some(Timestamp::now()) });
-        self.list.set_follow_mode(FollowMode::Tail);
-        self.list.scroll_to_end();
-        self.busy = true;
-        self.stopping = false;
+        self.shown.start_turn(text.into(), pictures);
+        if self.shown.id.is_none() {
+            self.trail.replace(Place::Started(self.shown.key));
+        }
+        self.sync_working(cx);
         cx.notify();
     }
 
     /// Abre Claude Code. Si no puede, explica por qué en la conversación.
     fn start_session(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !folder.is_dir() {
-            self.notice(format!("La carpeta de este chat ya no existe: {}", folder.display()), true);
+            self.shown.notice(format!("La carpeta de este chat ya no existe: {}", folder.display()), true);
             return false;
         }
-        let resume = self.current.clone().map(|id| {
+        let resume = self.shown.id.clone().map(|id| {
             // Dos procesos escribiendo en el mismo registro lo estropearían.
             let fork = history::open_elsewhere().contains(&id);
             Resume { id, fork }
         });
         if resume.as_ref().is_some_and(|resume| resume.fork) {
-            self.notice("Este chat está abierto en otro programa: sigues en una copia.", false);
+            self.shown.notice("Este chat está abierto en otro programa: sigues en una copia.", false);
         }
         let options = Options {
-            model: self.composer.model.clone(),
-            effort: self.composer.effort.clone(),
-            mode: Some(self.composer.mode.clone()),
-            extra_folders: self.composer.extra_folders.clone(),
+            model: self.shown.setup.model.clone(),
+            effort: self.shown.setup.effort.clone(),
+            mode: Some(self.shown.setup.mode.clone()),
+            extra_folders: self.shown.setup.extra_folders.clone(),
             resume,
         };
         match Session::start(folder, &options) {
@@ -1093,13 +1117,12 @@ impl Chat {
                 session.ask(&Query::Start);
                 session.ask(&Query::Applied);
                 session.ask(&Query::Context);
-                self.session = Some(session);
-                self.events = Some(cx.spawn_in(window, async move |this, cx| {
+                let key = self.shown.key;
+                self.shown.session = Some(session);
+                self.shown.events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Ok(event) = incoming.recv().await {
-                        let handled = this.update_in(cx, |this, window, cx| {
-                            this.handle(event, cx);
-                            this.finish_move(window, cx);
-                        });
+                        let handled =
+                            this.update_in(cx, |this, window, cx| this.handle(key, event, window, cx));
                         if handled.is_err() {
                             break;
                         }
@@ -1108,7 +1131,7 @@ impl Chat {
                 true
             }
             Err(error) => {
-                self.notice(error, true);
+                self.shown.notice(error, true);
                 false
             }
         }
@@ -1116,12 +1139,12 @@ impl Chat {
 
     pub fn stop_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Interrumpir no contesta los permisos en espera: se rechazan antes.
-        while !self.permissions.is_empty() {
+        while !self.shown.permissions.is_empty() {
             self.answer(false, cx);
         }
-        if let Some(session) = &mut self.session {
+        if let Some(session) = &mut self.shown.session {
             session.interrupt();
-            self.stopping = true;
+            self.shown.stopping = true;
         }
         self.focus_input(window, cx);
         cx.notify();
@@ -1129,7 +1152,7 @@ impl Chat {
 
     /// Respuesta desde los botones.
     pub fn decide(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown_since.elapsed() >= READ_DELAY {
+        if self.shown.shown_since.elapsed() >= READ_DELAY {
             self.answer(allow, cx);
         }
         self.focus_input(window, cx);
@@ -1146,9 +1169,9 @@ impl Chat {
     }
 
     fn answer(&mut self, allow: bool, cx: &mut Context<Self>) {
-        if let Some(request) = self.permissions.pop_front() {
+        if let Some(request) = self.shown.permissions.pop_front() {
             if allow && let Some(folder) = app_tools::requested_folder(&request) {
-                self.moving_to = Some(folder);
+                self.shown.moving_to = Some(folder);
             }
             self.respond(protocol::permission_response(&request, allow), cx);
         }
@@ -1156,11 +1179,11 @@ impl Chat {
 
     /// Envía la respuesta a la petición que se acaba de quitar y da paso a la siguiente.
     fn respond(&mut self, response: serde_json::Value, cx: &mut Context<Self>) {
-        if let Some(session) = &self.session {
+        if let Some(session) = &self.shown.session {
             session.send(response);
         }
-        self.answers.clear();
-        self.shown_since = Instant::now();
+        self.shown.answers.clear();
+        self.shown.shown_since = Instant::now();
         cx.notify();
     }
 
@@ -1171,12 +1194,12 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(questions) = self.permissions.front().map(protocol::questions) else { return };
-        if self.shown_since.elapsed() < READ_DELAY || question >= questions.len() {
+        let Some(questions) = self.shown.permissions.front().map(protocol::questions) else { return };
+        if self.shown.shown_since.elapsed() < READ_DELAY || question >= questions.len() {
             return;
         }
-        self.answers.resize(questions.len(), Vec::new());
-        let marked = &mut self.answers[question];
+        self.shown.answers.resize(questions.len(), Vec::new());
+        let marked = &mut self.shown.answers[question];
         if !questions[question].multiple {
             *marked = vec![option];
         } else if let Some(index) = marked.iter().position(|other| *other == option) {
@@ -1203,12 +1226,12 @@ impl Chat {
     }
 
     fn answer_questions(&mut self, text: Option<String>, cx: &mut Context<Self>) {
-        let Some(request) = self.permissions.pop_front() else { return };
+        let Some(request) = self.shown.permissions.pop_front() else { return };
         let answers: Vec<_> = protocol::questions(&request)
             .into_iter()
             .enumerate()
             .map(|(index, question)| {
-                let marked = self.answers.get(index).cloned().unwrap_or_default();
+                let marked = self.shown.answers.get(index).cloned().unwrap_or_default();
                 let labels: Vec<_> = marked
                     .into_iter()
                     .filter_map(|option| question.options.get(option).map(|(label, _)| label.as_str()))
@@ -1220,122 +1243,70 @@ impl Chat {
             .collect();
         let shown = answers.iter().map(|(_, answer)| answer.as_str()).collect::<Vec<_>>().join("\n");
         self.respond(protocol::question_response(&request, &answers), cx);
-        self.push(Entry::User { text: shown.into(), pictures: Vec::new(), at: Some(Timestamp::now()) });
+        self.shown.push(Entry::User { text: shown.into(), pictures: Vec::new(), at: Some(Timestamp::now()) });
     }
 
-    fn ask_permission(&mut self, request: PermissionRequest) {
-        if self.permissions.is_empty() {
-            self.shown_since = Instant::now();
+    /// Lo que dice el proceso de un chat, se vea o no.
+    fn handle(&mut self, key: u64, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        if let Event::Usage(usage) = event {
+            self.set_usage(usage);
+            cx.notify();
+            return;
         }
-        self.permissions.push_back(request);
+        let shown = self.shown.key == key;
+        let exited = matches!(event, Event::Exited { .. });
+        let ended = exited || matches!(event, Event::TurnEnded { .. });
+        let Some(talk) = self.find(key) else { return };
+        let (mark, old_id) = (talk.mark(), talk.id.clone());
+        talk.handle(event);
+        talk.unseen |= ended && !shown;
+        let (new_mark, id) = (talk.mark(), talk.id.clone());
+
+        let renamed = id != old_id;
+        if renamed && let Some(id) = id.clone() {
+            // Un chat nuevo o una copia estrenan identificador: siguen siendo el mismo sitio.
+            self.trail.rename(&old_id.map_or(Place::Started(key), Place::Saved), Place::Saved(id));
+        }
+        if ended || renamed {
+            self.refresh_sessions(cx);
+        }
+        if ended {
+            self.finish_turn(key, exited, window, cx);
+        }
+        // Sin identificador no sale en la lista: solo se llega a él con las flechas.
+        if ended && !shown && id.is_none() {
+            let text = "Un chat nuevo se ha cerrado antes de empezar. Con la flecha «Chat anterior» puedes ver por qué.";
+            window.push_notification(Notification::error(text), cx);
+        }
+        // Lo que escribe un chat que no se ve no cambia nada en la ventana.
+        if shown || new_mark != mark || ended {
+            cx.notify();
+        }
     }
 
-    /// Claude ya no espera la respuesta.
-    fn withdraw_permission(&mut self, is_withdrawn: impl Fn(&PermissionRequest) -> bool) {
-        self.permissions.retain(|request| !is_withdrawn(request));
-        self.answers.clear();
-        self.shown_since = Instant::now();
-    }
-
-    fn handle(&mut self, event: Event, cx: &mut Context<Self>) {
-        match event {
-            Event::Ready { model, session_id, mode } => {
-                self.composer.applied.model = model;
-                if !mode.is_empty() {
-                    self.composer.mode = mode;
-                }
-                // Un chat nuevo o una copia estrenan identificador: siguen siendo el mismo sitio.
-                self.trail.replace(Place::Saved(session_id.clone()));
-                self.current = Some(session_id);
-            }
-            Event::Mode(mode) => self.composer.mode = mode,
-            Event::Info(info) => self.composer.info = Arc::new(info),
-            Event::Applied(Applied { model, effort }) => self.composer.applied = Applied { model, effort },
-            Event::Context(context) => self.composer.context = context.or(self.composer.context.take()),
-            Event::ChangeRejected(error) => {
-                self.notice(format!("Claude Code no ha aceptado el cambio: {error}"), true);
-            }
-            // Si una consulta falla se conserva el último dato conocido.
-            Event::Usage(usage) => self.usage = usage.or(self.usage.take()),
-            Event::TextDelta(delta) => {
-                if let Some(Entry::Assistant(text)) = self.entries.last_mut() {
-                    text.push_str(&delta);
-                    self.remeasure(self.entries.len() - 1);
-                } else {
-                    self.push(Entry::Assistant(delta));
-                }
-            }
-            Event::ToolUse { id, name, input } => self.push_call(activity::ToolCall::new(id, name, input)),
-            Event::ToolResult(result) => {
-                let owner = self.entries.iter().rposition(
-                    |entry| matches!(entry, Entry::Activity(activity) if activity.has(&result.id)),
-                );
-                if let Some(index) = owner
-                    && let Entry::Activity(activity) = &mut self.entries[index]
-                {
-                    activity.finish(result);
-                    self.remeasure(index);
-                }
-                if self.context_asked.elapsed() >= CONTEXT_AGE {
-                    self.refresh_context(cx);
-                }
-            }
-            Event::Permission(request) => self.ask_permission(request),
-            Event::PermissionCancelled { request_id } => {
-                self.withdraw_permission(|request| request.request_id == request_id);
-            }
-            Event::AppTool { request_id, message } => {
-                match app_tools::receive(&request_id, &message, self.folder.as_deref()) {
-                    app_tools::Action::Reply(reply) => {
-                        if let Some(session) = &self.session {
-                            session.send(reply);
-                        }
-                    }
-                    app_tools::Action::Ask(request) => self.ask_permission(request),
-                    app_tools::Action::Cancel(call) => {
-                        self.withdraw_permission(|request| request.call.as_ref() == Some(&call));
-                    }
-                }
-            }
-            Event::UnsupportedRequest { request_id, subtype } => {
-                if let Some(session) = &self.session {
-                    session.send(protocol::unsupported_response(&request_id, &subtype));
-                }
-            }
-            Event::TurnEnded { error } => {
-                self.permissions.clear();
-                self.answers.clear();
-                if self.stopping {
-                    self.notice("Detenido.", false);
-                } else if let Some(error) = error {
-                    self.notice(error, true);
-                }
-                self.finish_turn(Some(Timestamp::now()));
-                self.busy = false;
-                self.stopping = false;
-                self.refresh_sessions(cx);
-                self.refresh_facts(cx);
-                self.refresh_usage(cx);
-                self.refresh_context(cx);
-                if self.panel.shows_changes() {
-                    self.reload_changes(cx);
-                }
-            }
-            Event::Exited { detail } => {
-                self.close_session(cx);
-                self.permissions.clear();
-                self.answers.clear();
-                self.busy = false;
-                self.stopping = false;
-                let text = if detail.is_empty() {
-                    "Claude Code se ha cerrado. El próximo mensaje lo volverá a abrir.".to_string()
-                } else {
-                    format!("Claude Code se ha cerrado: {detail}")
-                };
-                self.notice(text, true);
+    /// Lo que toca al acabar una respuesta, además de lo que ya ha apuntado el propio chat.
+    fn finish_turn(&mut self, key: u64, exited: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown.key == key;
+        let Some(talk) = self.find(key) else { return };
+        if exited && let Some(session) = talk.session.take() {
+            close_session(session, cx);
+        }
+        match (talk.moving_to.take(), talk.id.clone()) {
+            (Some(folder), Some(id)) => self.move_chat(id, folder, window, cx),
+            // Sin verse ni trabajar, su proceso solo ocuparía memoria.
+            _ if !shown => self.close_process(key, cx),
+            _ => {
+                talk.ask_context();
             }
         }
-        cx.notify();
+        if shown {
+            self.sync_working(cx);
+            self.refresh_facts(cx);
+            if self.panel.shows_changes() {
+                self.reload_changes(cx);
+            }
+        }
+        self.refresh_usage(cx);
     }
 
     pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1349,7 +1320,7 @@ impl Chat {
     }
 
     pub fn open_changes(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(folder) = self.folder.clone() {
+        if let Some(folder) = self.shown.folder.clone() {
             self.panel.open_changes(folder, cx);
             cx.notify();
         }
@@ -1358,7 +1329,7 @@ impl Chat {
     /// Actualiza los cambios sin quitar de delante la pestaña que se esté leyendo.
     fn reload_changes(&mut self, cx: &mut Context<Self>) {
         let active = self.panel.active_target();
-        if let Some(folder) = self.folder.clone() {
+        if let Some(folder) = self.shown.folder.clone() {
             self.panel.open_changes(folder, cx);
         }
         if let Some(active) = active {
@@ -1367,15 +1338,15 @@ impl Chat {
     }
 
     pub fn open_tree(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(folder) = &self.folder {
+        if let Some(folder) = &self.shown.folder {
             self.panel.open_tree(folder);
             cx.notify();
         }
     }
 
     pub fn open_terminal(&mut self, cx: &mut Context<Self>) {
-        if let Some(Err(error)) = self.folder.as_deref().map(panel::open_terminal) {
-            self.notice(format!("No pude abrir la terminal: {error}"), true);
+        if let Some(Err(error)) = self.shown.folder.as_deref().map(panel::open_terminal) {
+            self.shown.notice(format!("No pude abrir la terminal: {error}"), true);
             cx.notify();
         }
     }
@@ -1395,7 +1366,7 @@ impl Chat {
             return;
         }
         let path = link_path(url);
-        let path = self.folder.as_ref().map_or_else(|| path.clone(), |folder| folder.join(&path));
+        let path = self.shown.folder.as_ref().map_or_else(|| path.clone(), |folder| folder.join(&path));
         self.open_file(path, window, cx);
     }
 
@@ -1408,7 +1379,7 @@ impl Chat {
         panel_width: Option<Option<Pixels>>,
         cx: &mut Context<Self>,
     ) -> TitleBar {
-        let saved = self.current.as_deref().and_then(|id| self.sidebar.find(id));
+        let saved = self.shown.id.as_deref().and_then(|id| self.sidebar.find(id));
         let title =
             saved.map_or_else(|| "Chat nuevo".into(), |session| SharedString::from(session.title.clone()));
         let menu = saved.map(|session| {
@@ -1420,9 +1391,15 @@ impl Chat {
         let arrow = |id: &'static str, icon, tooltip: &'static str, direction| {
             icon_button(id, icon, icons::LARGE)
                 .tooltip(tooltip)
-                .enabled(self.trail.peek(direction, |place| place.is_available(&self.sidebar)).is_some())
+                .enabled(self.trail.peek(direction, |place| self.is_available(place)).is_some())
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(direction, window, cx)))
         };
+        let hidden_mark = self.background.iter().filter(|_| !sidebar_visible).filter_map(Conversation::mark);
+        let hidden_mark = hidden_mark.max_by_key(|mark| match mark {
+            Mark::Working => 0,
+            Mark::Finished => 1,
+            Mark::Waiting => 2,
+        });
         // Sin `occlude`, Windows trataría los botones como zona para arrastrar la ventana.
         let navigation = h_flex()
             .occlude()
@@ -1436,6 +1413,12 @@ impl Chat {
                         cx.notify();
                     })),
             )
+            // Sin la lista a la vista, lo que pasa en los demás chats se resume aquí.
+            .children(hidden_mark.map(|mark| {
+                div().id("hidden-mark").p_1().child(live::mark_dot(mark)).tooltip(move |window, cx| {
+                    Tooltip::new(format!("En otro chat: {}", sidebar::mark_label(mark))).build(window, cx)
+                })
+            }))
             .child(arrow("back", IconName::ChevronLeft, "Chat anterior", Direction::Back))
             .child(arrow("forward", IconName::ChevronRight, "Chat siguiente", Direction::Forward));
         let details = h_flex().occlude().flex_shrink_0().child(
@@ -1526,15 +1509,32 @@ impl Chat {
 
     fn render_conversation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let chat = cx.entity();
-        let at_end = self.list.is_scrolled_to_end().unwrap_or(true);
+        let at_end = self.shown.list.is_scrolled_to_end().unwrap_or(true);
         div()
             .flex_1()
             .min_h_0()
             .relative()
             .child(
-                list(self.list.clone(), move |index, _, cx| {
+                list(self.shown.list.clone(), move |index, _, cx| {
                     let this = chat.read(cx);
-                    let entry = transcript::render(index, &this.entries[index], this.folder.as_ref(), &chat);
+                    let talk = &this.shown;
+                    let activity = talk.live_activity();
+                    let entry = match talk.entries.get(index) {
+                        // Se dibuja en la última fila.
+                        Some(_) if activity.is_some_and(|(live, _)| live == index) => {
+                            return Empty.into_any_element();
+                        }
+                        Some(entry) => transcript::render(index, entry, talk.folder.as_ref(), &chat),
+                        None if talk.busy => {
+                            let live = Live {
+                                text: talk.doing(),
+                                elapsed: talk.working_since.elapsed(),
+                                placement: this.placement.clone(),
+                            };
+                            transcript::render_tail(talk.plan.as_ref(), &live, activity, &chat)
+                        }
+                        None => return Empty.into_any_element(),
+                    };
                     // Las filas de la lista no aplican los márgenes automáticos: hay que centrarlas desde fuera.
                     h_flex()
                         .w_full()
@@ -1550,14 +1550,14 @@ impl Chat {
                 area.child(h_flex().absolute().bottom_2().left_0().w_full().justify_center().child(
                     button("to-end").small().icon(IconName::ArrowDown).tooltip("Ir al final").on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.list.set_follow_mode(FollowMode::Tail);
-                            this.list.scroll_to_end();
+                            this.shown.list.set_follow_mode(FollowMode::Tail);
+                            this.shown.list.scroll_to_end();
                             cx.notify();
                         }),
                     ),
                 ))
             })
-            .vertical_scrollbar(&self.list)
+            .vertical_scrollbar(&self.shown.list)
     }
 
     /// Lo que va en lugar del cuadro de mensaje cuando el chat no se puede continuar.
@@ -1615,13 +1615,9 @@ impl Chat {
     }
 }
 
-/// Archivos modificados en una parte de la conversación.
-fn changed_files(entries: &[Entry]) -> Vec<FileChange> {
-    let calls = entries.iter().filter_map(|entry| match entry {
-        Entry::Activity(activity) => Some(&activity.calls),
-        _ => None,
-    });
-    activity::changes(calls.flatten())
+/// El cierre espera a Claude Code: va fuera del hilo de la interfaz para no congelarla.
+fn close_session(session: Session, cx: &App) {
+    cx.background_spawn(async move { drop(session) }).detach();
 }
 
 /// Ruta de un enlace como `src/main.rs:42` o `file:///C:/a%20b.txt#L3`, sin la línea.
@@ -1648,19 +1644,20 @@ fn column(width: f32) -> Div {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.placement.clear();
         let width = window.viewport_size().width;
         let narrow = width < px(NARROW);
         let sidebar_visible = self.sidebar_open && !narrow;
         let sidebar = sidebar_visible.then(|| {
             let account = usage_meter::Account {
                 name: self.user_name.clone(),
-                plan: self.composer.info.plan.clone().map(Into::into),
+                plan: self.shown.setup.info.plan.clone().map(Into::into),
                 usage: self.usage.clone(),
                 loading: self.query_task.is_some(),
             };
             let usage = usage_meter::render(account, cx);
             self.sidebar
-                .render(self.current.as_deref(), &self.search, &self.settings, usage, cx)
+                .render(self.shown.id.as_deref(), &self.marks(), &self.search, &self.settings, usage, cx)
                 .into_any_element()
         });
         let room = width - if sidebar_visible { px(sidebar::WIDTH) } else { px(0.) };
@@ -1670,31 +1667,32 @@ impl Render for Chat {
         let details_fit = room * if self.panel.open { 0.55 } else { 1. } >= px(MIN_CHAT + details::WIDTH);
         let details = (self.details_open && details_fit && !panel_only).then(|| {
             let details = Details {
-                folder: self.folder.clone(),
-                extra_folders: self.composer.extra_folders.clone(),
+                folder: self.shown.folder.clone(),
+                extra_folders: self.shown.setup.extra_folders.clone(),
                 branch: self.facts.branch.clone(),
                 uncommitted: self.facts.uncommitted,
                 instructions: self.facts.instructions.clone(),
                 memory: self.facts.memory.clone(),
-                files: changed_files(&self.entries),
+                files: changed_files(&self.shown.entries),
             };
             details::render(details, cx).into_any_element()
         });
         let panel = self.panel.open.then(|| {
-            self.panel.render(self.folder.as_ref(), self.facts.branch.as_ref(), cx).into_any_element()
+            self.panel.render(self.shown.folder.as_ref(), self.facts.branch.as_ref(), cx).into_any_element()
         });
         let in_title = self.panel.open.then(|| (!panel_only).then_some(panel_width));
         let title_bar = self.render_title_bar(sidebar_visible, narrow, in_title, cx);
 
         let orphan = self.orphan().cloned();
-        let home = self.entries.is_empty() && self.loading.is_none() && orphan.is_none();
+        let home = self.shown.entries.is_empty() && self.shown.loading.is_none() && orphan.is_none();
         let state = ComposerState {
-            busy: self.busy,
-            stopping: self.stopping,
-            can_compact: !self.busy && self.current.is_some(),
-            started: self.current.is_some(),
+            setup: &self.shown.setup,
+            busy: self.shown.busy,
+            stopping: self.shown.stopping,
+            can_compact: !self.shown.busy && self.shown.id.is_some(),
+            started: self.shown.id.is_some(),
             centered: home,
-            folder: self.folder.clone(),
+            folder: self.shown.folder.clone(),
             recent_folders: self.sidebar.recent_folders(RECENT_FOLDERS),
             branch: self.facts.branch.clone(),
             viewport: window.viewport_size(),
@@ -1707,11 +1705,9 @@ impl Render for Chat {
         let chat = if home {
             chat.child(self.render_home(composer))
         } else {
-            let request = self
-                .permissions
-                .front()
-                .cloned()
-                .map(|request| request::render(&request, self.permissions.len() - 1, &self.answers, cx));
+            let request = self.shown.permissions.front().cloned().map(|request| {
+                request::render(&request, self.shown.permissions.len() - 1, &self.shown.answers, cx)
+            });
             chat.child(self.render_conversation(cx))
                 .children(request.map(|request| div().px_3().child(column(COLUMN).pb_2().child(request))))
                 .child(div().px_3().child(column(COLUMN).pb_3().child(composer)))

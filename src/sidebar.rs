@@ -1,12 +1,12 @@
 //! Barra lateral: los chats guardados, agrupados por carpeta.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
-use agent_lite_core::{
+use claulite_core::{
     history::SessionInfo,
     search,
     settings::{GroupBy, SCRATCH, Settings, SortBy},
@@ -25,8 +25,9 @@ use gpui_kit::{
 
 use crate::{
     chat::Chat,
+    conversation::Mark,
     icons::{self, IconName, icon, icon_button},
-    palette,
+    live, palette,
     scroll_area::scroll_area,
 };
 
@@ -46,6 +47,9 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Opciones de «Última actividad», en días.
 const PERIODS: [(u64, &str); 4] =
     [(0, "Cualquier fecha"), (1, "Último día"), (7, "Últimos 7 días"), (30, "Últimos 30 días")];
+
+/// Estado de los chats que no están en reposo, por su identificador.
+pub type Marks<'a> = HashMap<&'a str, Mark>;
 
 struct Group {
     title: SharedString,
@@ -219,6 +223,7 @@ impl Sidebar {
     pub fn render(
         &self,
         current: Option<&str>,
+        marks: &Marks,
         search: &Entity<InputState>,
         settings: &Settings,
         footer: impl IntoElement,
@@ -228,11 +233,11 @@ impl Sidebar {
             let groups = self.groups.iter().enumerate();
             groups
                 .map(|(index, group)| {
-                    self.render_group(index, group, current, settings, cx).into_any_element()
+                    self.render_group(index, group, current, marks, settings, cx).into_any_element()
                 })
                 .collect()
         } else {
-            self.render_results(current, settings, cx)
+            self.render_results(current, marks, settings, cx)
         };
         v_flex()
             .w(px(WIDTH))
@@ -293,6 +298,7 @@ impl Sidebar {
     fn render_results(
         &self,
         current: Option<&str>,
+        marks: &Marks,
         settings: &Settings,
         cx: &mut Context<Chat>,
     ) -> Vec<AnyElement> {
@@ -312,7 +318,8 @@ impl Sidebar {
             if session.orphan {
                 folder = format!("{folder} · no encontrada").into();
             }
-            session_row(id, session, selected, settings, title_and_folder(session, folder), cx)
+            let mark = marks.get(session.id.as_str()).copied();
+            session_row(id, session, selected, mark, settings, title_and_folder(session, folder), cx)
                 .h(px(48.))
                 .on_click(cx.listener(move |chat, _, window, cx| chat.open(target.clone(), window, cx)))
                 .into_any_element()
@@ -325,6 +332,7 @@ impl Sidebar {
         index: usize,
         group: &Group,
         current: Option<&str>,
+        marks: &Marks,
         settings: &Settings,
         cx: &mut Context<Chat>,
     ) -> impl IntoElement + use<> {
@@ -335,7 +343,15 @@ impl Sidebar {
             (false, true) => group.sessions.len(),
             (false, false) => group.sessions.len().min(COLLAPSED_COUNT),
         };
-        let hidden = group.sessions.len() - visible;
+        // Un chat que trabaja o espera respuesta se ve aunque su grupo esté plegado.
+        let shown: Vec<_> = group
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(position, session)| *position < visible || marks.contains_key(session.id.as_str()))
+            .map(|(_, session)| session)
+            .collect();
+        let hidden = group.sessions.len() - shown.len();
         let path = group.folder.as_ref().map(|folder| SharedString::from(folder.display().to_string()));
         let (toggle_title, more_title) = (group.title.clone(), group.title.clone());
         let new_chat = group.folder.clone().map(|folder| {
@@ -401,7 +417,7 @@ impl Sidebar {
                         cx.notify();
                     })),
             )
-            .children(group.sessions.iter().take(visible).map(|session| {
+            .children(shown.into_iter().map(|session| {
                 let selected = current == Some(session.id.as_str());
                 let target = session.clone();
                 // En los demás grupos la carpeta ya está en el encabezado, o no importa.
@@ -411,7 +427,8 @@ impl Sidebar {
                 } else {
                     div().flex_1().min_w_0().truncate().child(SharedString::from(session.title.clone()))
                 };
-                session_row(session.id.clone().into(), session, selected, settings, content, cx)
+                let mark = marks.get(session.id.as_str()).copied();
+                session_row(session.id.clone().into(), session, selected, mark, settings, content, cx)
                     .when(with_folder, |row| row.h(px(48.)))
                     .on_click(cx.listener(move |chat, _, window, cx| chat.open(target.clone(), window, cx)))
             }))
@@ -480,11 +497,20 @@ pub fn chat_menu(
     }
 }
 
+pub fn mark_label(mark: Mark) -> &'static str {
+    match mark {
+        Mark::Working => "Claude está trabajando",
+        Mark::Waiting => "Claude espera tu respuesta",
+        Mark::Finished => "Claude ha acabado",
+    }
+}
+
 /// Fila de un chat con su menú, que aparece al pasar por encima.
 fn session_row(
     id: SharedString,
     session: &SessionInfo,
     selected: bool,
+    mark: Option<Mark>,
     settings: &Settings,
     content: impl IntoElement,
     cx: &mut Context<Chat>,
@@ -493,7 +519,16 @@ fn session_row(
         .dropdown_menu(chat_menu(session, settings, cx));
     // Encima del título y no a su lado, para no quitarle sitio cuando no se ve.
     let background = rgb(if selected { palette::SELECTED } else { palette::HOVER });
-    row(id, session.title.clone(), selected).relative().group("session").child(content).child(
+    let label = match mark {
+        Some(mark) => format!("{}. {}", session.title, mark_label(mark)),
+        None => session.title.clone(),
+    };
+    let row =
+        row(id, label, selected).relative().group("session").child(content).when_some(mark, |row, mark| {
+            row.child(live::mark_dot(mark))
+                .tooltip(move |window, cx| Tooltip::new(mark_label(mark)).build(window, cx))
+        });
+    row.child(
         div()
             .id("menu")
             .absolute()

@@ -31,7 +31,8 @@ icon_assets!(
         SquarePen,
         SquareSlash,
         ShieldCheck,
-        FoldVertical
+        FoldVertical,
+        CircleDashed
     ]
 );
 

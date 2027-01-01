@@ -1,6 +1,6 @@
 //! Lo que Claude deja en espera de una respuesta: permisos, planes y preguntas.
 
-use agent_lite_core::{
+use claulite_core::{
     app_tools,
     protocol::{self, PermissionRequest, Question},
 };

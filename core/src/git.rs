@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn shows_edited_and_new_files() {
-        let folder = std::env::temp_dir().join(format!("agent-lite-git-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("claulite-git-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         assert!(git(&folder, &["init", "-q", "-b", "trunk"]).is_some());
         std::fs::write(folder.join("a.txt"), "uno\n").unwrap();

@@ -10,19 +10,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+use claulite_core::glide::{FrameClock, Glide};
 use gpui_kit::*;
 
-/// Píxeles por línea de la rueda. Windows envía tres líneas por muesca.
-const LINE: Pixels = px(24.);
-/// Cuanto mayor, más larga es la frenada: en este tiempo se recorre el 63 % de lo que falta.
-const EASING: Duration = Duration::from_millis(60);
+/// Píxeles por línea de la rueda. Windows envía tres líneas por muesca: 100 píxeles, como en un navegador.
+const LINE: Pixels = px(100. / 3.);
 /// Tras una pausa no se recupera el tiempo perdido de golpe.
 const MAX_FRAME: Duration = Duration::from_millis(40);
 
 #[derive(Default)]
 struct Motion {
-    /// Lo que falta por recorrer.
-    pending: Point<Pixels>,
+    x: Glide,
+    y: Glide,
+    clock: FrameClock,
+    /// Lo que dura un refresco de la pantalla, si se sabe. Se consulta al empezar a moverse.
+    refresh: Option<Duration>,
     /// Último paso dado, o nada si está parado.
     last_step: Option<Instant>,
 }
@@ -55,9 +57,12 @@ impl SmoothScroll {
 
     fn add(&self, delta: Point<Pixels>, window: &mut Window) {
         let mut motion = self.0.borrow_mut();
-        motion.pending = point(accumulate(motion.pending.x, delta.x), accumulate(motion.pending.y, delta.y));
+        motion.x.add(delta.x.into());
+        motion.y.add(delta.y.into());
         if motion.last_step.is_none() {
             motion.last_step = Some(Instant::now());
+            motion.clock = FrameClock::default();
+            motion.refresh = refresh_interval();
             drop(motion);
             self.schedule(window);
         }
@@ -73,37 +78,64 @@ impl SmoothScroll {
             let mut motion = self.0.borrow_mut();
             let now = Instant::now();
             let elapsed = motion.last_step.map_or(Duration::ZERO, |last| now - last).min(MAX_FRAME);
-            let progress = 1. - (-elapsed.as_secs_f32() / EASING.as_secs_f32()).exp();
-            let delta = point(portion(motion.pending.x, progress), portion(motion.pending.y, progress));
-            motion.pending -= delta;
-            let finished = motion.pending == Point::default();
-            motion.last_step = (!finished).then_some(now);
+            let seconds = match motion.refresh {
+                Some(refresh) => motion.clock.tick(elapsed.as_secs_f32(), refresh.as_secs_f32()),
+                None => elapsed.as_secs_f32(),
+            };
+            let scale = window.scale_factor();
+            let delta = point(px(motion.x.advance(seconds, scale)), px(motion.y.advance(seconds, scale)));
+            motion.last_step = (motion.x.is_moving() || motion.y.is_moving()).then_some(now);
             delta
         };
         // El préstamo ya ha terminado: el evento vuelve a pasar por `layer`.
-        window.dispatch_event(
-            PlatformInput::Scroll(ScrollEvent {
-                position: window.mouse_position(),
-                delta: ScrollDelta::Pixels(delta),
-                modifiers: window.modifiers(),
-                touch_phase: TouchPhase::Moved,
-                source: ScrollSource::Pointer,
-            }),
-            cx,
-        );
+        if delta != Point::default() {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: window.mouse_position(),
+                    delta: ScrollDelta::Pixels(delta),
+                    modifiers: window.modifiers(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }),
+                cx,
+            );
+        }
         if self.0.borrow().last_step.is_some() {
             self.schedule(window);
         }
     }
 }
 
-/// Al cambiar de sentido se olvida lo pendiente, para que responda al momento.
-fn accumulate(pending: Pixels, delta: Pixels) -> Pixels {
-    if pending * f32::from(delta) < px(0.) { delta } else { pending + delta }
+/// Lo que tarda Windows en componer cada imagen de la pantalla.
+#[cfg(windows)]
+fn refresh_interval() -> Option<Duration> {
+    /// Principio de `DWM_TIMING_INFO`; el resto no se usa. La estructura va sin huecos.
+    #[repr(C, packed)]
+    struct TimingInfo {
+        size: u32,
+        refresh_numerator: u32,
+        refresh_denominator: u32,
+        rest: [u8; 280],
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetCompositionTimingInfo(window: *mut std::ffi::c_void, info: *mut TimingInfo) -> i32;
+    }
+    let mut info = TimingInfo {
+        size: size_of::<TimingInfo>() as u32,
+        refresh_numerator: 0,
+        refresh_denominator: 0,
+        rest: [0; 280],
+    };
+    // SAFETY: `info` tiene el tamaño que declara y Windows solo escribe dentro de él.
+    let status = unsafe { DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut info) };
+    let (numerator, denominator) = (info.refresh_numerator, info.refresh_denominator);
+    let seconds = f64::from(denominator) / f64::from(numerator);
+    // Un valor absurdo, como los que dan algunos equipos sin pantalla, es peor que medir el tiempo.
+    (status == 0 && (0.002..0.05).contains(&seconds)).then(|| Duration::from_secs_f64(seconds))
 }
 
-/// Parte de lo pendiente que toca en este fotograma: al menos un píxel, para no arrastrar el final.
-fn portion(pending: Pixels, progress: f32) -> Pixels {
-    let distance = f32::from(pending).abs();
-    px((distance * progress).max(1.).min(distance).copysign(f32::from(pending)))
+#[cfg(not(windows))]
+fn refresh_interval() -> Option<Duration> {
+    None
 }

@@ -1,8 +1,8 @@
-<img src="assets/logo.svg" width="72" alt="Logo de Agent Lite">
+<img src="assets/logo.svg" width="72" alt="Logo de Claulite">
 
-# agent-lite
+# claulite
 
-Agent Lite es una ventana de escritorio ligera para [Claude Code](https://claude.com/claude-code),
+Claulite es una ventana de escritorio ligera para [Claude Code](https://claude.com/claude-code),
 escrita en Rust con [GPUI](https://www.gpui.rs). Usa el comando `claude` que ya tienes instalado y su
 inicio de sesión: no pide ni guarda claves.
 
@@ -15,6 +15,9 @@ inicio de sesión: no pide ni guarda claves.
 - **Chat en directo**: la respuesta aparece según llega, con Markdown.
 - **Actividad resumida**: «Leyó a.rs, ejecutó 2 comandos +14 −2». Se despliega para ver cada comando, su
   resultado y las líneas cambiadas.
+- **Pasos a la vista**: en los encargos largos, Claude muestra la lista de pasos y por cuál va. Debajo, una línea
+  dice lo que hace en ese momento y cuánto lleva.
+- **Varios chats a la vez**: al abrir otro, Claude sigue trabajando en el anterior. Un punto en la lista dice cómo va.
 - **Cambios y archivos al lado**: los cambios de Git sin confirmar, el árbol de la carpeta y los archivos que
   menciona Claude, con resaltado.
 - **Imágenes y PDF**: se pegan, se arrastran o se eligen con «+».
@@ -49,14 +52,14 @@ tienes de sobra, puedes subir ese número.
 ## Uso
 
 ```powershell
-.\target\release\agent-lite.exe                              # sin carpeta; se puede elegir en la ventana
-.\target\release\agent-lite.exe <carpeta>                    # abre una carpeta concreta
-.\target\release\agent-lite.exe <carpeta> --model sonnet     # con otro modelo
+.\target\release\claulite.exe                                # sin carpeta; se puede elegir en la ventana
+.\target\release\claulite.exe <carpeta>                      # abre una carpeta concreta
+.\target\release\claulite.exe <carpeta> --model sonnet       # con otro modelo
 ```
 
 - «Intro» envía y «Mayús+Intro» salta de línea.
 - No hace falta elegir carpeta: con «Empezar desde cero», el chat recibe una vacía en
-  `%LOCALAPPDATA%\agent-lite\scratch-workspaces`.
+  `%LOCALAPPDATA%\claulite\scratch-workspaces`.
 - «Nuevo» o «Ctrl+N» empieza un chat en la carpeta actual; el «+» de una carpeta, en esa carpeta.
 - «/» muestra los comandos y las skills de Claude Code: «Intro» completa el elegido y otra vez «Intro» lo envía.
 - «+» añade archivos, da acceso a otra carpeta o compacta la conversación.
@@ -66,6 +69,10 @@ tienes de sobra, puedes subir ese número.
 - «Ctrl+K» va al buscador: «Intro» abre el primer resultado y «Esc» borra la búsqueda.
 - Las flechas de la barra de título, o los botones laterales del ratón, recorren los chats vistos desde que
   se abrió la ventana.
+- En la lista de chats, el punto verde que late indica que Claude trabaja; el amarillo, que espera tu respuesta; y el
+  azul, que ha acabado y aún no lo has visto. Con la barra lateral oculta, el punto sale junto a su botón.
+- Cuando un chat acaba sin estar a la vista, se cierra su proceso para liberar memoria, junto con lo que Claude dejara
+  en marcha en él, como un servidor de pruebas. El próximo mensaje lo vuelve a abrir. Cerrar la ventana detiene todos.
 - El uso se consulta al abrir la ventana, después de cada respuesta y al volver a ella si han pasado
   más de 5 minutos. El contexto de un chat guardado se calcula al abrirlo. Ninguna de las dos cosas gasta límite.
 - Un chat abierto en otro programa se continúa en una copia, para no estropear el original.
@@ -81,7 +88,7 @@ tienes de sobra, puedes subir ese número.
 - La aplicación no envía datos por su cuenta: toda la comunicación con Anthropic la hace Claude Code.
 - Los chats se leen de la carpeta de Claude Code (`~/.claude/projects`, o la que indique
   `CLAUDE_CONFIG_DIR`) y no se copian a otro sitio.
-- Las preferencias se guardan en `%APPDATA%\agent-lite\settings.json`: modelo, esfuerzo, orden de la lista y
+- Las preferencias se guardan en `%APPDATA%\claulite\settings.json`: modelo, esfuerzo, orden de la lista y
   chats fijados.
 - Las imágenes remotas de las respuestas no se cargan, para que no puedan enviar datos fuera.
 
@@ -101,8 +108,8 @@ ventana (src/) ── eventos ──< session.rs >── JSON por líneas ──
 ## Pruebas
 
 ```powershell
-cargo test -p agent-lite-core                # no compila GPUI
-cargo test -p agent-lite-core -- --ignored   # con la cuenta real, sin gastar límite
+cargo test -p claulite-core                  # no compila GPUI
+cargo test -p claulite-core -- --ignored     # con la cuenta real, sin gastar límite
 ```
 
 ## Límites conocidos

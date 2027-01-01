@@ -3,8 +3,10 @@
 
 mod chat;
 mod composer;
+mod conversation;
 mod details;
 mod icons;
+mod live;
 mod menu;
 mod palette;
 mod panel;
@@ -20,7 +22,7 @@ use std::path::PathBuf;
 use gpui_kit::{component::TitleBar, *};
 
 /// Nombre que muestra Windows en la barra de tareas.
-const APP_NAME: &str = "Agent Lite";
+const APP_NAME: &str = "Claulite";
 
 /// Atajo con la tecla principal de cada sistema.
 macro_rules! key {
@@ -29,7 +31,7 @@ macro_rules! key {
     };
 }
 
-/// Opciones de arranque: `agent-lite [carpeta] [--model <modelo>]`.
+/// Opciones de arranque: `claulite [carpeta] [--model <modelo>]`.
 #[derive(Default)]
 struct Options {
     folder: Option<PathBuf>,
@@ -74,7 +76,8 @@ fn main() {
             ..TitleBar::window_options()
         };
         gpui_kit::open_window(window_options, cx, move |window, cx| {
-            cx.new(|cx| chat::Chat::new(options.folder, options.model, window, cx))
+            let chat = cx.new(|cx| chat::Chat::new(options.folder, options.model, window, cx));
+            cx.new(|cx| live::Shell::new(chat, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);

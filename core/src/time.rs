@@ -1,4 +1,6 @@
-//! Fechas relativas: «Hace 6 minutos».
+//! Fechas relativas, «Hace 6 minutos», y duraciones, «6 min 36 s».
+
+use std::time::Duration;
 
 pub use jiff::Timestamp;
 
@@ -20,9 +22,24 @@ fn since(time: Timestamp, now: Timestamp) -> String {
     }
 }
 
+pub fn elapsed(time: Duration) -> String {
+    let seconds = time.as_secs();
+    match seconds {
+        ..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min {} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {} min", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_how_long_something_takes() {
+        let label = |seconds| elapsed(Duration::from_secs(seconds));
+        assert_eq!([label(9), label(396), label(3900)], ["9 s", "6 min 36 s", "1 h 5 min"]);
+    }
 
     #[test]
     fn rounds_down_to_the_largest_unit() {

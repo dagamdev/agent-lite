@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use agent_lite_core::{activity::file_name, git, process};
+use claulite_core::{activity::file_name, git, process};
 use gpui_kit::{
     component::{
         diff::{Diff, DiffFile, DiffState},

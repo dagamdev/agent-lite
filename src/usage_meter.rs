@@ -1,6 +1,6 @@
 //! Pie de la barra lateral: la cuenta y un anillo con el uso del plan, que se detalla al pulsarlo.
 
-use agent_lite_core::usage::{Limit, Usage};
+use claulite_core::usage::{Limit, Usage};
 use gpui_kit::{
     component::{
         Sizable as _, button::ButtonVariants as _, h_flex, popover::Popover, progress::ProgressCircle, v_flex,

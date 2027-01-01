@@ -449,7 +449,7 @@ mod tests {
 
     impl TempProjects {
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("agent-lite-{name}-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("claulite-{name}-{}", std::process::id()));
             std::fs::create_dir_all(root.join("project")).unwrap();
             Self(root)
         }
